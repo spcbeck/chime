@@ -4,6 +4,14 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
+### Added
+* Pure-Crystal `AIFF` / `AIFC` inspector, decoder (`NONE`, `sowt`, `fl32`/`FL32`), encoder (16/24/32-bit PCM), and `MARK`/`INST` loop markers.
+* Pure-Crystal RFC 9639 `FLAC` inspector and full frame decoder (constant, verbatim, fixed, and LPC subframes; independent, left-side, right-side, and mid-side channels; `VORBIS_COMMENT` `LOOPSTART`/`LOOPLENGTH` parsing) with zero external C libraries.
+* Pure-Crystal `MP3` frame/Xing/VBRI header inspector, optional `-Dwith_mpg123` (`libmpg123`) PCM decoder, and Godot 4 `.mp3.import` support in `ImportAuditor` and `ImportEnforcer`.
+* Standalone `chime.yml` manifest support (`Chime::Manifest`, `chime cook chime.yml`, `chime check chime.yml`) with shared defaults, per-set budgets, and `emit_randomizer`.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

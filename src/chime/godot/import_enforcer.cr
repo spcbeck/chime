@@ -6,7 +6,7 @@ module Chime
     # Enforces or checks Godot 4 `*.ogg.import` and `*.wav.import` `[params]` sidecars.
     module ImportEnforcer
       SKIP_DIRS       = Set{".git", ".godot", ".geode-cache", ".cache", "builds", "node_modules", ".shards"}
-      IMPORT_SUFFIXES = {".ogg.import", ".oga.import", ".wav.import", ".wave.import"}
+      IMPORT_SUFFIXES = {".ogg.import", ".oga.import", ".wav.import", ".wave.import", ".mp3.import"}
 
       struct Options
         property? dry_run : Bool
@@ -139,7 +139,7 @@ module Chime
         is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
 
         case info.format
-        in Format::OGG
+        in Format::OGG, Format::MP3
           if is_loop
             targets["loop"] = "true"
             if (lr = info.loop_region) && info.sample_rate > 0
@@ -174,6 +174,8 @@ module Chime
             targets["edit/trim"] = "false"
             targets["edit/normalize"] = "false"
           end
+        in Format::FLAC, Format::AIFF
+          # Not native Godot 4 runtime audio import formats; leave untouched.
         end
 
         targets

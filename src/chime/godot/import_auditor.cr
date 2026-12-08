@@ -137,6 +137,33 @@ module Chime
               )
             end
           end
+        when ".mp3"
+          if importer = parsed.remap("importer")
+            if importer != "\"mp3\""
+              issues << AuditIssue.new(
+                path: import_path,
+                rule: "godot4.audio_importer_mismatch",
+                severity: Severity::Error,
+                message: "MP3 audio uses importer=#{importer} instead of \"mp3\""
+              )
+            end
+          end
+
+          if is_loop && parsed.param("loop") == "false"
+            issues << AuditIssue.new(
+              path: import_path,
+              rule: "godot4.loop_disabled",
+              severity: Severity::Warning,
+              message: "Looping MP3 has loop=false in .import"
+            )
+          elsif !is_loop && parsed.param("loop") == "true"
+            issues << AuditIssue.new(
+              path: import_path,
+              rule: "godot4.non_loop_enabled",
+              severity: Severity::Warning,
+              message: "Non-looping MP3 has loop=true in .import"
+            )
+          end
         end
 
         issues

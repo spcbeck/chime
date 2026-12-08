@@ -5,18 +5,34 @@ module Chime
   enum Format
     WAV
     OGG
+    FLAC
+    AIFF
+    MP3
 
     def extension : String
       case self
-      in WAV then ".wav"
-      in OGG then ".ogg"
+      in WAV  then ".wav"
+      in OGG  then ".ogg"
+      in FLAC then ".flac"
+      in AIFF then ".aiff"
+      in MP3  then ".mp3"
       end
     end
 
     def label : String
       case self
-      in WAV then "wav"
-      in OGG then "ogg"
+      in WAV  then "wav"
+      in OGG  then "ogg"
+      in FLAC then "flac"
+      in AIFF then "aiff"
+      in MP3  then "mp3"
+      end
+    end
+
+    def writable? : Bool
+      case self
+      in WAV, OGG, AIFF then true
+      in FLAC, MP3      then false
       end
     end
 
@@ -30,17 +46,23 @@ module Chime
 
     def self.parse(str : String) : Format
       case str.strip.downcase.lstrip('.')
-      when "wav", "wave" then WAV
-      when "ogg", "oga"  then OGG
+      when "wav", "wave"         then WAV
+      when "ogg", "oga"          then OGG
+      when "flac"                then FLAC
+      when "aif", "aiff", "aifc" then AIFF
+      when "mp3"                 then MP3
       else
-        raise ValidationError.new("Unsupported audio format '#{str}' (expected wav or ogg)")
+        raise ValidationError.new("Unsupported audio format '#{str}' (expected wav, ogg, flac, aiff, or mp3)")
       end
     end
 
     def self.from_extension?(path : String) : Format?
       case File.extname(path).downcase
-      when ".wav", ".wave" then WAV
-      when ".ogg", ".oga"  then OGG
+      when ".wav", ".wave"          then WAV
+      when ".ogg", ".oga"           then OGG
+      when ".flac"                  then FLAC
+      when ".aif", ".aiff", ".aifc" then AIFF
+      when ".mp3"                   then MP3
       end
     end
 
@@ -55,12 +77,48 @@ module Chime
       if bytes.size >= 4 && bytes[0, 4] == "OggS".to_slice
         return OGG
       end
+      if bytes.size >= 4 && bytes[0, 4] == "fLaC".to_slice
+        return FLAC
+      end
+      if bytes.size >= 12 && bytes[0, 4] == "FORM".to_slice && (bytes[8, 4] == "AIFF".to_slice || bytes[8, 4] == "AIFC".to_slice)
+        return AIFF
+      end
+      if bytes.size >= 10 && bytes[0, 3] == "ID3".to_slice
+        after = id3v2_payload_offset(bytes)
+        if bytes.size >= after + 4 && bytes[after, 4] == "fLaC".to_slice
+          return FLAC
+        end
+        return MP3
+      end
+      if looks_like_mp3_frame?(bytes)
+        return MP3
+      end
       if fname = filename
         if ext_fmt = from_extension?(fname)
           return ext_fmt
         end
       end
       raise FormatError.new("Unable to detect audio format#{filename ? " for '#{filename}'" : ""}")
+    end
+
+    private def self.id3v2_payload_offset(bytes : Bytes) : Int32
+      return 0 unless bytes.size >= 10 && bytes[0, 3] == "ID3".to_slice
+      size = ((bytes[6].to_i32 & 0x7F) << 21) |
+             ((bytes[7].to_i32 & 0x7F) << 14) |
+             ((bytes[8].to_i32 & 0x7F) << 7) |
+             (bytes[9].to_i32 & 0x7F)
+      footer = (bytes[5] & 0x10_u8) != 0_u8 ? 10 : 0
+      10 + size + footer
+    end
+
+    private def self.looks_like_mp3_frame?(bytes : Bytes) : Bool
+      return false if bytes.size < 4
+      return false unless bytes[0] == 0xFF_u8 && (bytes[1] & 0xE0_u8) == 0xE0_u8
+      version = (bytes[1] >> 3) & 0x03_u8
+      layer = (bytes[1] >> 1) & 0x03_u8
+      bitrate_idx = (bytes[2] >> 4) & 0x0F_u8
+      sr_idx = (bytes[2] >> 2) & 0x03_u8
+      version != 1_u8 && layer == 1_u8 && bitrate_idx >= 1_u8 && bitrate_idx <= 14_u8 && sr_idx <= 2_u8
     end
   end
 

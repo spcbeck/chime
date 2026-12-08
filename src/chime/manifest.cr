@@ -1,0 +1,343 @@
+require "json"
+require "yaml"
+
+module Chime
+  # Declarative `chime.yml` audio pipeline and budget configuration.
+  class Manifest
+    include YAML::Serializable
+
+    class BudgetFields
+      include YAML::Serializable
+
+      getter max_duration : Float64?
+      getter min_duration : Float64?
+      getter max_file_size : Int64?
+      getter max_ram : Int64?
+      getter sample_rate : Int32?
+      getter channels : Int32?
+      getter? require_mono : Bool?
+      getter max_peak_db : Float64?
+      getter max_true_peak_dbtp : Float64?
+      getter min_lufs : Float64?
+      getter max_lufs : Float64?
+      getter min_rms_db : Float64?
+      getter max_rms_db : Float64?
+      getter? forbid_clipping : Bool?
+      getter max_dc_offset : Float64?
+      getter max_leading_silence_ms : Float64?
+      getter max_trailing_silence_ms : Float64?
+      getter? forbid_fake_stereo : Bool?
+      getter min_stereo_correlation : Float64?
+      getter max_loop_seam_db : Float64?
+      getter max_lra_lu : Float64?
+      getter? strict : Bool?
+
+      def initialize
+      end
+    end
+
+    module CookFields
+      getter format : String?
+      getter quality : Float64?
+      getter bit_depth : Int32?
+      getter sample_rate : Int32?
+      getter channels : Int32?
+      getter? mono : Bool?
+      getter? auto_mono : Bool?
+      getter highpass_hz : Float64?
+      getter? remove_dc : Bool?
+      getter? trim_silence : Bool?
+      getter trim_threshold_db : Float64?
+      getter trim_pad_ms : Float64?
+      getter trim_fade_ms : Float64?
+      getter fade_in_ms : Float64?
+      getter fade_out_ms : Float64?
+      getter loop_crossfade_ms : Float64?
+      getter auto_loop_crossfade_ms : Float64?
+      getter target_lufs : Float64?
+      getter target_peak_db : Float64?
+      getter ceiling_db : Float64?
+      getter? no_limiter : Bool?
+      getter? dither : Bool?
+      getter? preserve_loop_markers : Bool?
+      getter? verify_encoded : Bool?
+      getter? emit_randomizer : Bool?
+      getter randomizer_mode : String?
+      getter random_pitch : Float64?
+      getter random_volume_offset_db : Float64?
+      getter budgets : BudgetFields?
+
+      def validate_fields!(context : String) : Nil
+        if fmt = format
+          parsed = Format.parse(fmt)
+          unless parsed.writable?
+            raise ValidationError.new("#{context}: output format '#{fmt}' is decode-only")
+          end
+        end
+        if q = quality
+          raise ValidationError.new("#{context}: quality must be in [-0.1, 1.0] (got #{q})") if q < -0.1 || q > 1.0
+        end
+        if bd = bit_depth
+          raise ValidationError.new("#{context}: bit_depth must be 16, 24, or 32 (got #{bd})") unless bd.in?(16, 24, 32)
+        end
+        if sr = sample_rate
+          raise ValidationError.new("#{context}: sample_rate must be > 0 (got #{sr})") if sr <= 0
+        end
+        if ch = channels
+          raise ValidationError.new("#{context}: channels must be 1 or 2 (got #{ch})") unless ch.in?(1, 2)
+        end
+        if rm = randomizer_mode
+          Godot::RandomizerEmitter::PlaybackMode.parse(rm)
+        end
+        if rp = random_pitch
+          raise ValidationError.new("#{context}: random_pitch must be >= 1.0 (got #{rp})") if rp < 1.0
+        end
+      end
+    end
+
+    class Defaults
+      include YAML::Serializable
+      include CookFields
+
+      def initialize
+      end
+    end
+
+    class SetEntry
+      include YAML::Serializable
+      include CookFields
+
+      getter name : String
+      getter source : String
+      getter output : String
+
+      def initialize(@name : String, @source : String, @output : String)
+      end
+    end
+
+    struct CookManifestReport
+      include JSON::Serializable
+
+      getter sets_cooked : Int32
+      getter files_cooked : Int32
+      getter randomizers_emitted : Int32
+      getter results : Array(CookResult)
+      getter randomizer_paths : Array(String)
+
+      def initialize(
+        @sets_cooked : Int32,
+        @files_cooked : Int32,
+        @randomizers_emitted : Int32,
+        @results : Array(CookResult),
+        @randomizer_paths : Array(String),
+      )
+      end
+    end
+
+    getter version : Int32
+    getter target : String?
+    getter res_root : String?
+    getter defaults : Defaults?
+    getter sets : Array(SetEntry)
+
+    def self.load(path : String) : Manifest
+      raise Error.new("Manifest '#{path}' not found") unless File.file?(path)
+      raw = begin
+        File.read(path)
+      rescue ex : File::Error
+        raise Error.new("Cannot read manifest '#{path}': #{ex.message}")
+      end
+      manifest = from_yaml(raw)
+      manifest.validate!
+      manifest
+    rescue ex : YAML::ParseException
+      raise ValidationError.new("Invalid YAML in '#{path}': #{ex.message}")
+    end
+
+    def validate! : Nil
+      raise ValidationError.new("Unsupported manifest version #{@version} (expected 1)") unless @version == 1
+      if t = @target
+        Target.parse(t)
+      end
+      @defaults.try(&.validate_fields!("manifest defaults"))
+      @sets.each do |entry|
+        entry.validate_fields!("manifest set '#{entry.name}'")
+      end
+    end
+
+    def cook(manifest_path : String, jobs : Int32 = Parallel.default_jobs) : CookManifestReport
+      base_dir = File.dirname(File.expand_path(manifest_path))
+      eff_res_root = if rr = @res_root
+                       File.expand_path(rr, base_dir)
+                     else
+                       base_dir
+                     end
+
+      all_results = [] of CookResult
+      all_randomizers = [] of String
+
+      @sets.each do |entry|
+        src_abs = File.expand_path(entry.source, base_dir)
+        out_abs = File.expand_path(entry.output, base_dir)
+        cook_opts = resolve_cook_options(entry)
+
+        if File.directory?(src_abs)
+          results = Cooker.cook_directory(src_abs, out_abs, cook_opts, jobs: jobs)
+          all_results.concat(results)
+          if resolve_bool(entry.emit_randomizer?, @defaults.try(&.emit_randomizer?), false)
+            rand_opts = resolve_randomizer_options(entry)
+            all_randomizers.concat(
+              Godot::RandomizerEmitter.emit_for_directory(out_abs, eff_res_root, options: rand_opts)
+            )
+          end
+        elsif File.file?(src_abs)
+          dest_file = if Dir.exists?(out_abs) || File.extname(out_abs).empty?
+                        stem = File.basename(src_abs, File.extname(src_abs))
+                        File.join(out_abs, "#{stem}#{cook_opts.format.extension}")
+                      else
+                        out_abs
+                      end
+          all_results << Cooker.cook_file(src_abs, dest_file, cook_opts)
+        else
+          raise ValidationError.new("Manifest set '#{entry.name}' source does not exist: #{src_abs}")
+        end
+      end
+
+      CookManifestReport.new(
+        sets_cooked: @sets.size,
+        files_cooked: all_results.size,
+        randomizers_emitted: all_randomizers.size,
+        results: all_results,
+        randomizer_paths: all_randomizers.sort!
+      )
+    end
+
+    def check(
+      manifest_path : String,
+      strict : Bool = false,
+      jobs : Int32 = Parallel.default_jobs,
+    ) : Checker::Report
+      base_dir = File.dirname(File.expand_path(manifest_path))
+      parsed_target = @target.try { |target_str| Target.parse(target_str) }
+
+      total_files = 0
+      all_issues = [] of AuditIssue
+
+      @sets.each do |entry|
+        out_abs = File.expand_path(entry.output, base_dir)
+        cfg = resolve_check_config(entry, parsed_target, strict: strict, jobs: jobs)
+        rep = Checker.run([out_abs], cfg)
+        total_files += rep.files_checked
+        all_issues.concat(rep.issues)
+      end
+
+      error_count = all_issues.count(&.severity.error?)
+      warning_count = all_issues.count(&.severity.warning?)
+      eff_strict = strict || (@defaults.try(&.budgets.try(&.strict?)) == true)
+      passed = error_count == 0 && (!eff_strict || warning_count == 0)
+
+      Checker::Report.new(
+        files_checked: total_files,
+        error_count: error_count,
+        warning_count: warning_count,
+        passed: passed,
+        issues: all_issues
+      )
+    end
+
+    private def resolve_cook_options(entry : SetEntry) : CookOptions
+      d = @defaults
+      fmt_str = entry.format || d.try(&.format) || "ogg"
+      fmt = Format.parse(fmt_str)
+      quality = (entry.quality || d.try(&.quality) || 0.6).to_f32
+      bit_depth = entry.bit_depth || d.try(&.bit_depth) || 16
+      sample_rate = entry.sample_rate || d.try(&.sample_rate)
+      is_mono = resolve_bool(entry.mono?, d.try(&.mono?), false)
+      channels = is_mono ? 1 : (entry.channels || d.try(&.channels))
+      no_limiter = resolve_bool(entry.no_limiter?, d.try(&.no_limiter?), false)
+      ceiling_db = no_limiter ? nil : (entry.ceiling_db || d.try(&.ceiling_db) || -1.0)
+
+      CookOptions.new(
+        format: fmt,
+        quality: quality,
+        bit_depth: bit_depth,
+        sample_rate: sample_rate,
+        channels: channels,
+        auto_mono: resolve_bool(entry.auto_mono?, d.try(&.auto_mono?), false),
+        highpass_hz: entry.highpass_hz || d.try(&.highpass_hz),
+        remove_dc: resolve_bool(entry.remove_dc?, d.try(&.remove_dc?), true),
+        trim_silence: resolve_bool(entry.trim_silence?, d.try(&.trim_silence?), false),
+        trim_threshold_db: entry.trim_threshold_db || d.try(&.trim_threshold_db) || -60.0,
+        trim_pad_ms: entry.trim_pad_ms || d.try(&.trim_pad_ms) || 10.0,
+        trim_fade_ms: entry.trim_fade_ms || d.try(&.trim_fade_ms) || 5.0,
+        fade_in_ms: entry.fade_in_ms || d.try(&.fade_in_ms),
+        fade_out_ms: entry.fade_out_ms || d.try(&.fade_out_ms),
+        loop_crossfade_ms: entry.loop_crossfade_ms || d.try(&.loop_crossfade_ms),
+        auto_loop_crossfade_ms: entry.auto_loop_crossfade_ms || d.try(&.auto_loop_crossfade_ms),
+        target_lufs: entry.target_lufs || d.try(&.target_lufs),
+        target_peak_db: entry.target_peak_db || d.try(&.target_peak_db),
+        ceiling_db: ceiling_db,
+        dither: resolve_bool(entry.dither?, d.try(&.dither?), false),
+        preserve_loop_markers: resolve_bool(entry.preserve_loop_markers?, d.try(&.preserve_loop_markers?), true),
+        verify_encoded: resolve_bool(entry.verify_encoded?, d.try(&.verify_encoded?), true)
+      )
+    end
+
+    private def resolve_randomizer_options(entry : SetEntry) : Godot::RandomizerEmitter::Options
+      d = @defaults
+      mode_str = entry.randomizer_mode || d.try(&.randomizer_mode)
+      mode = mode_str ? Godot::RandomizerEmitter::PlaybackMode.parse(mode_str) : Godot::RandomizerEmitter::PlaybackMode::RandomNoRepeats
+      pitch = entry.random_pitch || d.try(&.random_pitch) || 1.1
+      vol = entry.random_volume_offset_db || d.try(&.random_volume_offset_db) || 0.0
+
+      Godot::RandomizerEmitter::Options.new(
+        playback_mode: mode,
+        random_pitch: pitch,
+        random_volume_offset_db: vol
+      )
+    end
+
+    private def resolve_check_config(
+      entry : SetEntry,
+      target : Target?,
+      strict : Bool,
+      jobs : Int32,
+    ) : Checker::Config
+      sb = entry.budgets
+      db = @defaults.try(&.budgets)
+
+      Checker::Config.new(
+        max_duration_sec: sb.try(&.max_duration) || db.try(&.max_duration),
+        min_duration_sec: sb.try(&.min_duration) || db.try(&.min_duration),
+        max_file_size: sb.try(&.max_file_size) || db.try(&.max_file_size),
+        max_ram_bytes: sb.try(&.max_ram) || db.try(&.max_ram),
+        expected_sample_rate: sb.try(&.sample_rate) || db.try(&.sample_rate),
+        expected_channels: sb.try(&.channels) || db.try(&.channels),
+        require_mono: resolve_bool(sb.try(&.require_mono?), db.try(&.require_mono?), false),
+        max_peak_db: sb.try(&.max_peak_db) || db.try(&.max_peak_db),
+        max_true_peak_dbtp: sb.try(&.max_true_peak_dbtp) || db.try(&.max_true_peak_dbtp),
+        min_lufs: sb.try(&.min_lufs) || db.try(&.min_lufs),
+        max_lufs: sb.try(&.max_lufs) || db.try(&.max_lufs),
+        min_rms_db: sb.try(&.min_rms_db) || db.try(&.min_rms_db),
+        max_rms_db: sb.try(&.max_rms_db) || db.try(&.max_rms_db),
+        forbid_clipping: resolve_bool(sb.try(&.forbid_clipping?), db.try(&.forbid_clipping?), false),
+        max_dc_offset: sb.try(&.max_dc_offset) || db.try(&.max_dc_offset),
+        max_leading_silence_ms: sb.try(&.max_leading_silence_ms) || db.try(&.max_leading_silence_ms),
+        max_trailing_silence_ms: sb.try(&.max_trailing_silence_ms) || db.try(&.max_trailing_silence_ms),
+        forbid_fake_stereo: resolve_bool(sb.try(&.forbid_fake_stereo?), db.try(&.forbid_fake_stereo?), false),
+        min_stereo_correlation: sb.try(&.min_stereo_correlation) || db.try(&.min_stereo_correlation),
+        max_loop_seam_db: sb.try(&.max_loop_seam_db) || db.try(&.max_loop_seam_db),
+        max_lra_lu: sb.try(&.max_lra_lu) || db.try(&.max_lra_lu),
+        target: target,
+        strict: strict || resolve_bool(sb.try(&.strict?), db.try(&.strict?), false),
+        jobs: jobs
+      )
+    end
+
+    private def resolve_bool(primary : Bool?, fallback : Bool?, default : Bool) : Bool
+      return primary unless primary.nil?
+      return fallback unless fallback.nil?
+      default
+    end
+  end
+end

@@ -20,10 +20,11 @@ require "./chime/godot/randomizer_emitter"
 require "./chime/deduplicator"
 require "./chime/checker"
 require "./chime/cooker"
+require "./chime/manifest"
 
 # Pure-Crystal WAV & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` support.
 module Chime
-  VERSION = "0.2.0"
+  VERSION = "0.3.0"
 
   @@mkdir_mutex = Mutex.new
 

@@ -1,15 +1,21 @@
 require "./format"
 require "./wav"
 require "./vorbis"
+require "./aiff"
+require "./flac"
+require "./mp3"
 
 module Chime
   module Codec
     def self.decode(bytes : Bytes, format : Format? = nil, filename : String? = nil) : AudioBuffer
       fmt = format || Format.detect(bytes, filename)
       case fmt
-      when .wav? then WAV.decode(bytes)
-      when .ogg? then Vorbis.decode(bytes)
-      else            raise FormatError.new("Unsupported audio format #{fmt}")
+      when .wav?  then WAV.decode(bytes)
+      when .ogg?  then Vorbis.decode(bytes)
+      when .aiff? then AIFF.decode(bytes)
+      when .flac? then FLAC.decode(bytes)
+      when .mp3?  then MP3.decode(bytes)
+      else             raise FormatError.new("Unsupported audio format #{fmt}")
       end
     end
 
@@ -27,9 +33,13 @@ module Chime
       loop_region : LoopRegion? = nil,
     ) : Nil
       case format
-      when .wav? then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
-      when .ogg? then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
-      else            raise FormatError.new("Unsupported audio format #{format}")
+      when .wav?  then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
+      when .ogg?  then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
+      when .aiff? then AIFF.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
+      when .flac?, .mp3?
+        raise ValidationError.new("Format '#{format.label}' is decode-only; cannot encode to #{format.label}")
+      else
+        raise FormatError.new("Unsupported audio format #{format}")
       end
     end
 
@@ -49,9 +59,12 @@ module Chime
     def self.inspect(bytes : Bytes, filename : String? = nil, format : Format? = nil) : AudioInfo
       fmt = format || Format.detect(bytes, filename)
       case fmt
-      when .wav? then WAV.inspect(bytes, filename)
-      when .ogg? then Vorbis.inspect(bytes, filename)
-      else            raise FormatError.new("Unsupported audio format #{fmt}")
+      when .wav?  then WAV.inspect(bytes, filename)
+      when .ogg?  then Vorbis.inspect(bytes, filename)
+      when .aiff? then AIFF.inspect(bytes, filename)
+      when .flac? then FLAC.inspect(bytes, filename)
+      when .mp3?  then MP3.inspect(bytes, filename)
+      else             raise FormatError.new("Unsupported audio format #{fmt}")
       end
     end
   end

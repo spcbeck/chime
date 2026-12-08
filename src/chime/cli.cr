@@ -93,9 +93,9 @@ module Chime
       inputs = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime cook <input_file_or_dir> -o <output_file_or_dir> [options]"
+        opts.banner = "Usage: chime cook <input_or_manifest> [-o <output>] [options]"
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
-        opts.on("--format FMT", "Output format: ogg or wav") { |v| opts_cfg.format = Format.parse(v) }
+        opts.on("--format FMT", "Output format: ogg, wav, or aiff") { |v| opts_cfg.format = Format.parse(v) }
         opts.on("--quality Q", "Vorbis quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
         opts.on("--bit-depth BITS", "WAV bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
@@ -126,11 +126,22 @@ module Chime
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("chime cook requires exactly one input file or directory") unless inputs.size == 1
+      raise ValidationError.new("chime cook requires exactly one input file, directory, or manifest") unless inputs.size == 1
+
+      input = inputs[0]
+      if out_path.nil? && File.file?(input) && File.extname(input).downcase.in?(".yml", ".yaml")
+        report = Manifest.load(input).cook(input, jobs: jobs)
+        if json_output
+          stdout.puts report.to_pretty_json
+        else
+          stdout.puts "Cooked #{report.sets_cooked} set(s), #{report.files_cooked} file(s), emitted #{report.randomizers_emitted} randomizer(s)"
+        end
+        return 0
+      end
+
       dest = out_path
       raise ValidationError.new("chime cook requires -o / --output") unless dest
 
-      input = inputs[0]
       if Dir.exists?(input)
         results = Cooker.cook_directory(input, dest, opts_cfg, jobs: jobs)
         if json_output
@@ -191,7 +202,11 @@ module Chime
       return 0 if help_requested
       raise ValidationError.new("chime check requires at least one path") if paths.empty?
 
-      report = Checker.run(paths, cfg)
+      report = if paths.size == 1 && File.file?(paths[0]) && File.extname(paths[0]).downcase.in?(".yml", ".yaml")
+                 Manifest.load(paths[0]).check(paths[0], strict: cfg.strict?, jobs: cfg.jobs)
+               else
+                 Checker.run(paths, cfg)
+               end
       if json_output
         stdout.puts report.to_pretty_json
       else
