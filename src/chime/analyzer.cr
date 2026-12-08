@@ -7,12 +7,18 @@ module Chime
 
     getter peak_linear : Float64
     getter peak_dbfs : Float64
+    getter true_peak_linear : Float64
+    getter true_peak_dbtp : Float64
     getter rms_dbfs : Float64
     getter integrated_lufs : Float64
     getter dc_offset : Float64
     getter clipping_samples : Int64
     getter leading_silence_sec : Float64
     getter trailing_silence_sec : Float64
+    getter loop_seam_db : Float64
+    getter stereo_correlation : Float64?
+    getter? fake_stereo : Bool
+    getter loudness_range_lu : Float64
 
     def initialize(
       @peak_linear : Float64,
@@ -23,7 +29,15 @@ module Chime
       @clipping_samples : Int64,
       @leading_silence_sec : Float64,
       @trailing_silence_sec : Float64,
+      true_peak_linear : Float64? = nil,
+      true_peak_dbtp : Float64? = nil,
+      @loop_seam_db : Float64 = -120.0,
+      @stereo_correlation : Float64? = nil,
+      @fake_stereo : Bool = false,
+      @loudness_range_lu : Float64 = 0.0,
     )
+      @true_peak_linear = true_peak_linear || @peak_linear
+      @true_peak_dbtp = true_peak_dbtp || @peak_dbfs
     end
   end
 
@@ -38,10 +52,45 @@ module Chime
     end
   end
 
-  # Computes sample peak, RMS, BS.1770-4 K-weighted integrated LUFS, DC offset, clipping, and silence.
+  # Computes sample peak, 4x oversampled true peak (dBTP), RMS, BS.1770-4 LUFS, DC offset, clipping, and silence.
   module Analyzer
     FLOOR_DB       =     -120.0
     CLIP_THRESHOLD = 0.9999_f32
+    TP_TAPS        =         12
+    TP_HALF_TAPS   =          5
+    TP_PHASES      = build_true_peak_phases
+
+    private def self.build_true_peak_phases : StaticArray(StaticArray(Float64, 12), 3)
+      phases = StaticArray(StaticArray(Float64, 12), 3).new do |_|
+        StaticArray(Float64, 12).new(0.0)
+      end
+
+      [1, 2, 3].each_with_index do |phase, p_idx|
+        frac = phase.to_f64 / 4.0
+        sum = 0.0
+        taps = StaticArray(Float64, 12).new(0.0)
+        TP_TAPS.times do |tap|
+          k = tap - TP_HALF_TAPS
+          d = frac - k.to_f64
+          sinc = if d.abs < 1e-12
+                   1.0
+                 else
+                   px = Math::PI * d
+                   Math.sin(px) / px
+                 end
+          # 12-tap Hann window centered around d = 0 (radius 6.0)
+          u = d / 6.0
+          win = u.abs >= 1.0 ? 0.0 : 0.5 * (1.0 + Math.cos(Math::PI * u))
+          val = sinc * win
+          taps[tap] = val
+          sum += val
+        end
+        TP_TAPS.times { |tap| taps[tap] /= sum }
+        phases[p_idx] = taps
+      end
+
+      phases
+    end
 
     private class Biquad
       def initialize(@b0 : Float64, @b1 : Float64, @b2 : Float64, @a1 : Float64, @a2 : Float64)
@@ -111,17 +160,27 @@ module Chime
                               {buffer.duration, 0.0}
                             end
 
-      lufs = compute_integrated_lufs(buffer)
+      lufs, lra = compute_loudness_metrics(buffer)
+      true_peak_lin = Math.max(peak_lin, compute_true_peak(buffer))
+      true_peak_db = linear_to_db(true_peak_lin)
+      loop_seam_db = compute_loop_seam_db(buffer)
+      stereo_corr, is_fake_stereo = compute_stereo_metrics(buffer)
 
       SignalMetrics.new(
         peak_linear: peak_lin,
         peak_dbfs: peak_db,
+        true_peak_linear: true_peak_lin,
+        true_peak_dbtp: true_peak_db,
         rms_dbfs: rms_db,
         integrated_lufs: lufs,
         dc_offset: dc_offset,
         clipping_samples: clip_count,
         leading_silence_sec: lead_sec,
-        trailing_silence_sec: trail_sec
+        trailing_silence_sec: trail_sec,
+        loop_seam_db: loop_seam_db,
+        stereo_correlation: stereo_corr,
+        fake_stereo: is_fake_stereo,
+        loudness_range_lu: lra
       )
     end
 
@@ -134,14 +193,155 @@ module Chime
       10.0 ** (db / 20.0)
     end
 
+    # ITU-R BS.1770-4 4x oversampled polyphase FIR true peak (linear amplitude).
+    def self.compute_true_peak(buffer : AudioBuffer) : Float64
+      frames = buffer.frames
+      channels = buffer.channels
+      samples = buffer.samples
+      return 0.0 if frames == 0 || samples.empty?
+
+      max_peak = 0.0
+      phases = TP_PHASES
+
+      ch = 0
+      while ch < channels
+        f_idx = 0
+        while f_idx < frames
+          center = samples[f_idx * channels + ch].abs.to_f64
+          max_peak = center if center > max_peak
+
+          if f_idx >= TP_HALF_TAPS && f_idx + (TP_TAPS - 1 - TP_HALF_TAPS) < frames
+            p_idx = 0
+            while p_idx < 3
+              taps = phases[p_idx]
+              acc = 0.0
+              base_frame = f_idx - TP_HALF_TAPS
+              t = 0
+              while t < TP_TAPS
+                acc += samples[(base_frame + t) * channels + ch].to_f64 * taps[t]
+                t += 1
+              end
+              av = acc.abs
+              max_peak = av if av > max_peak
+              p_idx += 1
+            end
+          else
+            p_idx = 0
+            while p_idx < 3
+              taps = phases[p_idx]
+              acc = 0.0
+              t = 0
+              while t < TP_TAPS
+                src_f = f_idx + t - TP_HALF_TAPS
+                if src_f >= 0 && src_f < frames
+                  acc += samples[src_f * channels + ch].to_f64 * taps[t]
+                end
+                t += 1
+              end
+              av = acc.abs
+              max_peak = av if av > max_peak
+              p_idx += 1
+            end
+          end
+
+          f_idx += 1
+        end
+        ch += 1
+      end
+
+      max_peak
+    end
+
+    # Second-order wrap discontinuity level (dBFS) across the end -> start loop boundary.
+    def self.compute_loop_seam_db(buffer : AudioBuffer) : Float64
+      frames = buffer.frames
+      channels = buffer.channels
+      return FLOOR_DB if frames < 2
+
+      samples = buffer.samples
+      max_err = 0.0
+
+      ch = 0
+      while ch < channels
+        x0 = samples[ch].to_f64
+        xn1 = samples[(frames - 1) * channels + ch].to_f64
+        err = if frames >= 4
+                x1 = samples[channels + ch].to_f64
+                xn2 = samples[(frames - 2) * channels + ch].to_f64
+                expected_step = 0.5 * ((x1 - x0) + (xn1 - xn2))
+                ((x0 - xn1) - expected_step).abs
+              else
+                (x0 - xn1).abs
+              end
+        max_err = err if err > max_err
+        ch += 1
+      end
+
+      linear_to_db(max_err)
+    end
+
+    # Pearson stereo phase correlation [-1.0, 1.0] and fake-stereo (dual-mono) check.
+    def self.compute_stereo_metrics(buffer : AudioBuffer) : {Float64?, Bool}
+      return {nil, false} unless buffer.channels == 2
+      frames = buffer.frames
+      return {1.0, true} if frames == 0
+
+      samples = buffer.samples
+      sum_lr = 0.0
+      sum_l2 = 0.0
+      sum_r2 = 0.0
+      max_diff = 0.0
+      sum_sig_sq = 0.0
+      sum_diff_sq = 0.0
+
+      f_idx = 0
+      while f_idx < frames
+        base = f_idx * 2
+        left = samples[base].to_f64
+        right = samples[base + 1].to_f64
+        sum_lr += left * right
+        sum_l2 += left * left
+        sum_r2 += right * right
+
+        diff = (left - right).abs
+        max_diff = diff if diff > max_diff
+        mid = 0.5 * (left + right)
+        sum_sig_sq += mid * mid
+        sum_diff_sq += diff * diff
+        f_idx += 1
+      end
+
+      denom = Math.sqrt(sum_l2 * sum_r2)
+      corr = denom <= 1e-12 ? 1.0 : (sum_lr / denom).clamp(-1.0, 1.0)
+
+      is_fake = if max_diff <= 1e-4
+                  true
+                else
+                  sig_rms = Math.sqrt(sum_sig_sq / frames.to_f64)
+                  diff_rms = Math.sqrt(sum_diff_sq / frames.to_f64)
+                  sig_rms > 1e-8 && (diff_rms / sig_rms) <= db_to_linear(-50.0)
+                end
+
+      {corr, is_fake}
+    end
+
     # ITU-R BS.1770-4 K-weighted integrated loudness in LUFS.
     def self.compute_integrated_lufs(buffer : AudioBuffer) : Float64
+      compute_loudness_metrics(buffer)[0]
+    end
+
+    # EBU R128 loudness range (LRA) in LU from 3 s short-term K-weighted blocks.
+    def self.compute_loudness_range(buffer : AudioBuffer) : Float64
+      compute_loudness_metrics(buffer)[1]
+    end
+
+    # Computes `{integrated_lufs, loudness_range_lu}` in a single K-weighted pass.
+    def self.compute_loudness_metrics(buffer : AudioBuffer) : {Float64, Float64}
       frames = buffer.frames
       channels = buffer.channels
       sr = buffer.sample_rate.to_f64
-      return FLOOR_DB if frames == 0 || sr <= 0.0
+      return {FLOOR_DB, 0.0} if frames == 0 || sr <= 0.0
 
-      # Compute K-weighted squared energy per frame across weighted channels.
       pre_filters = Array(Biquad).new(channels) { build_shelf_biquad(sr) }
       rlb_filters = Array(Biquad).new(channels) { build_rlb_biquad(sr) }
 
@@ -172,15 +372,27 @@ module Chime
       # For short clips (< 400 ms), fall back to ungated whole-clip K-weighted mean square.
       if frames < block_frames
         mean_e = frame_energy.sum / frames.to_f64
-        return energy_to_lufs(mean_e)
+        return {energy_to_lufs(mean_e), 0.0}
       end
 
-      # Prefix sum for O(1) sliding window energy averages.
       prefix = Array(Float64).new(frames + 1, 0.0)
       frames.times do |i|
         prefix[i + 1] = prefix[i] + frame_energy[i]
       end
 
+      abs_thresh_e = 10.0 ** ((-70.0 + 0.691) / 10.0)
+      lufs = compute_gated_lufs(prefix, frames, block_frames, hop_frames, abs_thresh_e)
+      lra = compute_lra_from_prefix(prefix, frames, sr, hop_frames, abs_thresh_e)
+      {lufs, lra}
+    end
+
+    private def self.compute_gated_lufs(
+      prefix : Array(Float64),
+      frames : Int32,
+      block_frames : Int32,
+      hop_frames : Int32,
+      abs_thresh_e : Float64,
+    ) : Float64
       block_energies = [] of Float64
       start = 0
       while start + block_frames <= frames
@@ -189,7 +401,6 @@ module Chime
         start += hop_frames
       end
 
-      abs_thresh_e = 10.0 ** ((-70.0 + 0.691) / 10.0)
       abs_gated = block_energies.select { |e| e >= abs_thresh_e }
       return FLOOR_DB if abs_gated.empty?
 
@@ -201,6 +412,47 @@ module Chime
       return FLOOR_DB if rel_gated.empty?
 
       energy_to_lufs(rel_gated.sum / rel_gated.size.to_f64)
+    end
+
+    private def self.compute_lra_from_prefix(
+      prefix : Array(Float64),
+      frames : Int32,
+      sr : Float64,
+      hop_frames : Int32,
+      abs_thresh_e : Float64,
+    ) : Float64
+      st_frames = Math.max(1, (3.0 * sr).round.to_i32)
+      return 0.0 if frames < st_frames
+
+      st_energies = [] of Float64
+      start = 0
+      while start + st_frames <= frames
+        mean_e = (prefix[start + st_frames] - prefix[start]) / st_frames.to_f64
+        st_energies << mean_e if mean_e >= abs_thresh_e
+        start += hop_frames
+      end
+      return 0.0 if st_energies.size < 2
+
+      abs_mean_e = st_energies.sum / st_energies.size.to_f64
+      rel_thresh_lufs = energy_to_lufs(abs_mean_e) - 20.0
+      rel_thresh_e = 10.0 ** ((rel_thresh_lufs + 0.691) / 10.0)
+
+      rel_gated_lufs = st_energies.select { |e| e >= rel_thresh_e }.map { |e| energy_to_lufs(e) }
+      return 0.0 if rel_gated_lufs.size < 2
+
+      rel_gated_lufs.sort!
+      p10 = percentile_sorted(rel_gated_lufs, 0.10)
+      p95 = percentile_sorted(rel_gated_lufs, 0.95)
+      Math.max(0.0, p95 - p10)
+    end
+
+    private def self.percentile_sorted(sorted : Array(Float64), pct : Float64) : Float64
+      return sorted[0] if sorted.size == 1
+      pos = pct * (sorted.size - 1).to_f64
+      lo = pos.floor.to_i32
+      hi = Math.min(sorted.size - 1, pos.ceil.to_i32)
+      frac = pos - lo.to_f64
+      sorted[lo] * (1.0 - frac) + sorted[hi] * frac
     end
 
     private def self.energy_to_lufs(energy : Float64) : Float64

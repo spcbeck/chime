@@ -49,11 +49,12 @@ module Chime
         AudioBuffer.new(dst, buffer.channels, buffer.sample_rate)
       end
 
-      # Linked-channel envelope limiter + hard safety clip guaranteeing `|x| <= ceiling_linear`.
+      # Lookahead linked-channel envelope limiter + hard safety clip guaranteeing `|x| <= ceiling_linear`.
       def self.limit(
         buffer : AudioBuffer,
         ceiling_dbfs : Float64 = -1.0,
         release_ms : Float64 = 50.0,
+        lookahead_ms : Float64 = 5.0,
       ) : AudioBuffer
         frames = buffer.frames
         channels = buffer.channels
@@ -62,10 +63,10 @@ module Chime
         ceiling = Analyzer.db_to_linear(ceiling_dbfs).to_f32
         rel_samples = Math.max(1.0, buffer.sample_rate.to_f64 * (release_ms / 1000.0))
         rel_coeff = Math.exp(-1.0 / rel_samples)
+        la_frames = Math.max(0, (buffer.sample_rate.to_f64 * (lookahead_ms / 1000.0)).round.to_i32)
 
         src = buffer.samples
-        dst = Slice(Float32).new(src.size)
-        gain = 1.0
+        target_gains = Array(Float64).new(frames, 1.0)
 
         f_idx = 0
         while f_idx < frames
@@ -78,14 +79,38 @@ module Chime
             ch += 1
           end
 
-          target_gain = frame_peak > ceiling ? (ceiling.to_f64 / frame_peak.to_f64) : 1.0
-          if target_gain < gain
-            gain = target_gain
+          if frame_peak > ceiling
+            target_gains[f_idx] = ceiling.to_f64 / frame_peak.to_f64
+          end
+          f_idx += 1
+        end
+
+        if la_frames > 0 && frames > 1
+          inv_la = 1.0 / la_frames.to_f64
+          f_idx = frames - 2
+          while f_idx >= 0
+            nxt = target_gains[f_idx + 1]
+            if nxt < 1.0
+              ramped = nxt + (1.0 - nxt) * inv_la
+              target_gains[f_idx] = ramped if ramped < target_gains[f_idx]
+            end
+            f_idx -= 1
+          end
+        end
+
+        dst = Slice(Float32).new(src.size)
+        gain = 1.0
+        f_idx = 0
+        while f_idx < frames
+          t_gain = target_gains[f_idx]
+          if t_gain < gain
+            gain = t_gain
           else
-            gain = 1.0 - (1.0 - gain) * rel_coeff
+            gain = Math.min(t_gain, 1.0 - (1.0 - gain) * rel_coeff)
           end
 
           g32 = gain.to_f32
+          base = f_idx * channels
           ch = 0
           while ch < channels
             dst[base + ch] = (src[base + ch] * g32).clamp(-ceiling, ceiling)
@@ -115,7 +140,7 @@ module Chime
       def self.normalize_lufs(
         buffer : AudioBuffer,
         target_lufs : Float64 = -16.0,
-        ceiling_dbfs : Float64 = -1.0,
+        ceiling_dbfs : Float64? = -1.0,
       ) : AudioBuffer
         return buffer.clone if buffer.frames == 0
 
@@ -124,7 +149,11 @@ module Chime
 
         gain_db = target_lufs - cur_lufs
         gained = apply_gain_db(buffer, gain_db)
-        limit(gained, ceiling_dbfs: ceiling_dbfs)
+        if ceil = ceiling_dbfs
+          limit(gained, ceiling_dbfs: ceil)
+        else
+          gained
+        end
       end
     end
   end

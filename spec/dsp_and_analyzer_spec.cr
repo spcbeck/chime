@@ -1,11 +1,13 @@
 require "./spec_helper"
 
 describe "Chime DSP transforms and signal analyzer" do
-  it "computes peak, RMS, BS.1770-4 LUFS, DC offset, clipping, and silence" do
+  it "computes peak, true peak, RMS, BS.1770-4 LUFS, DC offset, clipping, and silence" do
     # 1 second of 1 kHz sine at 0.5 amplitude (-6.02 dBFS peak, ~-9.03 dBFS RMS)
     sine = Chime::AudioBuffer.sine(frames: 48000, sample_rate: 48000, channels: 2, frequency: 1000.0, amplitude: 0.5_f32)
     metrics = Chime::Analyzer.analyze(sine)
     metrics.peak_dbfs.should be_close(-6.02, 0.1)
+    metrics.true_peak_dbtp.should be_close(-6.02, 0.15)
+    metrics.true_peak_linear.should be >= metrics.peak_linear
     metrics.rms_dbfs.should be_close(-9.03, 0.1)
     metrics.integrated_lufs.should be_close(-6.5, 1.5)
     metrics.dc_offset.should be < 0.001
@@ -19,6 +21,29 @@ describe "Chime DSP transforms and signal analyzer" do
     p_metrics.dc_offset.should be_close(0.5, 0.001)
     p_metrics.leading_silence_sec.should be_close(0.025, 0.002)
     p_metrics.trailing_silence_sec.should be_close(0.025, 0.002)
+  end
+
+  it "detects fs/4 45-degree inter-sample true peak overshoot (~0 dBTP vs -3.01 dBFS sample peak)" do
+    frames = 400
+    buf = Chime::AudioBuffer.zeros(frames: frames, sample_rate: 48000, channels: 1)
+    frames.times do |idx|
+      val = Math.sin(Math::PI * 0.5 * idx.to_f64 + Math::PI * 0.25).to_f32
+      buf.set_sample(idx, 0, val)
+    end
+    metrics = Chime::Analyzer.analyze(buf)
+    metrics.peak_dbfs.should be_close(-3.01, 0.05)
+    metrics.true_peak_dbtp.should be_close(0.0, 0.2)
+  end
+
+  it "handles empty, silent, and short (<400ms) buffers gracefully" do
+    empty = Chime::AudioBuffer.zeros(frames: 0, sample_rate: 44100, channels: 1)
+    e_metrics = Chime::Analyzer.analyze(empty)
+    e_metrics.peak_dbfs.should eq(Chime::Analyzer::FLOOR_DB)
+    e_metrics.true_peak_dbtp.should eq(Chime::Analyzer::FLOOR_DB)
+
+    short = Chime::AudioBuffer.sine(frames: 2400, sample_rate: 48000, channels: 1, frequency: 1000.0, amplitude: 0.5_f32)
+    s_metrics = Chime::Analyzer.analyze(short)
+    s_metrics.integrated_lufs.should be_close(-9.1, 1.0)
   end
 
   it "removes DC, converts channels, resamples, trims silence, crossfades loops, and normalizes LUFS without clipping" do
@@ -59,5 +84,12 @@ describe "Chime DSP transforms and signal analyzer" do
     n_metrics.integrated_lufs.should be_close(-14.0, 0.5)
     n_metrics.peak_dbfs.should be <= -0.99
     n_metrics.clipping_samples.should eq(0)
+
+    # 7. Disabling limiter via ceiling_db: nil allows gain past -1.0 dBFS without limiting
+    unconstrained = Chime::Cooker.cook_buffer(
+      quiet,
+      Chime::CookOptions.new(target_lufs: -0.5, ceiling_db: nil)
+    )
+    Chime::Analyzer.analyze(unconstrained).peak_dbfs.should be > -0.5
   end
 end

@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to `chime` are documented in this file.
+
+## [Unreleased]
+
+## [0.2.0] - 2026-12-08
+
+### Added
+* WAV `smpl` chunk and OGG Vorbis `LOOPSTART` / `LOOPLENGTH` loop marker parsing, writing, and preservation across `Cooker.cook_file` (`LoopRegion`, `AudioInfo#loop_region`).
+* Game-audio DSP transforms: 2nd-order Butterworth high-pass filter (`Transforms::Filter.highpass`, `--highpass`), raised-cosine fade-in/out (`Transforms::Fade.apply`, `--fade-in`/`--fade-out`), fake-stereo detection and collapse (`Transforms::Channels.fake_stereo?`/`auto_mono`, `--auto-mono`), deterministic TPDF 16-bit WAV dithering (`--dither`), and lookahead envelope limiting in `Transforms::Normalize.limit`.
+* Extended signal metrics (`SignalMetrics#loop_seam_db`, `stereo_correlation`, `fake_stereo?`, `loudness_range_lu`) and `Checker` rules (`--max-leading-silence`, `--max-trailing-silence`, `--forbid-fake-stereo`, `--min-phase-correlation`, `--max-loop-seam`, `--max-lra`).
+* Expanded `Godot::ImportAuditor` checks (`godot4.audio_importer_mismatch`, `godot4.non_loop_enabled`, `godot4.wav_double_processing`), new `Godot::ImportEnforcer` (`chime godot-imports`), and `Godot::RandomizerEmitter` (`chime godot-randomizer`) for `AudioStreamRandomizer` `.tres` generation.
+* Content-based audio deduplicator (`Chime::Deduplicator`, `chime audit-dups`) supporting both exact PCM SHA-256 and cross-format acoustic fingerprint matching.
+* Deterministic OGG Vorbis stream serial derivation via SHA-256 of audio payload and encoding settings (with optional explicit `serial` override).
+* ITU-R BS.1770-4 4× oversampled polyphase FIR true peak measurement (`SignalMetrics#true_peak_linear`, `SignalMetrics#true_peak_dbtp`) and `Checker::Config#max_true_peak_dbtp` / `--max-true-peak`.
+* Post-encode verification readback in `Cooker.cook_file` (`CookOptions#verify_encoded?`, `--no-verify`) with ceiling/clipping warnings when lossy encoding introduces overshoot.
+* Multi-core `Chime::Parallel.map` (`-Dexecution_context`), `Chime::Inspector.collect_files` / `inspect_paths`, `Cooker.cook_directory`, and `--jobs` support across `inspect`, `cook`, and `check`.
+* Typed `Chime::Target` (`Godot4`), `Chime::Severity` (`Warning`, `Error`), and top-level `Chime::AuditIssue` matching `luster` v0.4 conventions.
+* 64-bit IEEE float WAV decoding, RIFF `fact` chunk emission for 32-bit float WAVs, 4 GiB RIFF payload guard, and chained OGG bitstream format mismatch detection.
+* GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+
+### Changed
+* **Breaking:** `AudioInfo#format` is now typed as `Chime::Format` (serialized as `"wav"`/`"ogg"` in JSON).
+* **Breaking:** `Checker::Config#target` is now `Chime::Target?` and `Checker::Issue` is aliased to `Chime::AuditIssue` with typed `Chime::Severity` (`"warning"`/`"error"` in JSON).
+* `WAV.inspect` now computes `decoded_ram_bytes` using the actual WAV bit depth instead of hardcoding 16-bit.
+* `CookOptions#ceiling_db = nil` (`--no-limiter`) now disables limiting even when `target_lufs` is specified.
+
+## [0.1.0] - 2026-12-07
+
+### Added
+* Initial `chime` WAV/OGG Vorbis codec, BS.1770-4 LUFS analyzer, DSP transforms, `Cooker`, `Checker`, Godot 4 `.import` auditor, and CLI (`inspect`, `cook`, `check`).

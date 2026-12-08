@@ -1,4 +1,4 @@
-require "random"
+require "digest/sha256"
 require "./lib_vorbis"
 
 module Chime
@@ -74,9 +74,10 @@ module Chime
           bitrate = vi.bitrate_nominal.to_i64 if bitrate <= 0
           bitrate_opt = bitrate > 0 ? bitrate : nil
           decoded_ram = frames * channels.to_i64 * 2_i64
+          loop_region = extract_loop_region(LibVorbis.ov_comment(pointerof(vf), -1), frames)
 
           AudioInfo.new(
-            format: Format::OGG.label,
+            format: Format::OGG,
             channels: channels,
             sample_rate: sample_rate,
             bit_depth: 16,
@@ -85,7 +86,8 @@ module Chime
             file_size: bytes.size.to_i64,
             decoded_ram_bytes: decoded_ram,
             path: filename,
-            bitrate_bps: bitrate_opt
+            bitrate_bps: bitrate_opt,
+            loop_region: loop_region
           )
         ensure
           LibVorbis.ov_clear(pointerof(vf))
@@ -110,10 +112,15 @@ module Chime
           raise FormatError.new("Invalid Vorbis channels=#{channels} or rate=#{sample_rate}") if channels <= 0 || sample_rate <= 0
 
           total_frames = LibVorbis.ov_pcm_total(pointerof(vf), -1)
-          cap_samples = total_frames > 0 ? (total_frames * channels).to_i32 : (sample_rate * channels)
+          cap_samples = if total_frames > 0
+                          Math.min(total_frames * channels.to_i64, 16_777_216_i64).to_i32
+                        else
+                          sample_rate * channels
+                        end
           pcm_out = Array(Float32).new(cap_samples)
           pcm_ptr = Pointer(Pointer(Float32)).null
           current_section = 0
+          last_section = -1
 
           loop do
             n = LibVorbis.ov_read_float(pointerof(vf), pointerof(pcm_ptr), 4096, pointerof(current_section))
@@ -122,6 +129,18 @@ module Chime
               # OV_HOLE (-3) can occur transiently on stream boundaries; other negative values are errors.
               next if n == -3
               raise CodecError.new("Vorbis decode failed (err=#{n})")
+            end
+
+            if current_section != last_section
+              if last_section != -1
+                sec_vi_ptr = LibVorbis.ov_info(pointerof(vf), current_section)
+                raise FormatError.new("Missing Vorbis info header in chained section") if sec_vi_ptr.null?
+                sec_vi = sec_vi_ptr.value
+                if sec_vi.channels != channels || sec_vi.rate.to_i32 != sample_rate
+                  raise FormatError.new("Chained OGG Vorbis stream changed format from #{channels}ch/#{sample_rate}Hz to #{sec_vi.channels}ch/#{sec_vi.rate}Hz")
+                end
+              end
+              last_section = current_section
             end
 
             frames_read = n.to_i32
@@ -146,7 +165,14 @@ module Chime
         end
       end
 
-      def self.encode(buffer : AudioBuffer, io : IO, quality : Float32 = 0.6_f32) : Nil
+      def self.encode(
+        buffer : AudioBuffer,
+        io : IO,
+        quality : Float32 = 0.6_f32,
+        serial : Int32? = nil,
+        loop_region : LoopRegion? = nil,
+        comments : Hash(String, String)? = nil,
+      ) : Nil
         if quality < -0.1_f32 || quality > 1.0_f32
           raise ValidationError.new("OGG Vorbis quality must be in [-0.1, 1.0] (got #{quality})")
         end
@@ -166,6 +192,15 @@ module Chime
           LibVorbis.vorbis_comment_init(pointerof(vc))
           begin
             LibVorbis.vorbis_comment_add_tag(pointerof(vc), "ENCODER", "chime")
+            if lr = loop_region
+              LibVorbis.vorbis_comment_add_tag(pointerof(vc), "LOOPSTART", lr.start_frame.to_s)
+              LibVorbis.vorbis_comment_add_tag(pointerof(vc), "LOOPLENGTH", lr.length_frames.to_s)
+            end
+            if extra = comments
+              extra.keys.sort!.each do |key|
+                LibVorbis.vorbis_comment_add_tag(pointerof(vc), key, extra[key])
+              end
+            end
 
             vd = LibVorbis::VorbisDspState.new
             rc = LibVorbis.vorbis_analysis_init(pointerof(vd), pointerof(vi))
@@ -176,8 +211,8 @@ module Chime
               raise CodecError.new("vorbis_block_init failed (err=#{rc})") if rc != 0
               begin
                 os = LibVorbis::OggStreamState.new
-                serial = Random.rand(Int32::MAX)
-                rc = LibVorbis.ogg_stream_init(pointerof(os), serial)
+                stream_serial = serial || derive_serial(buffer, quality, loop_region, comments)
+                rc = LibVorbis.ogg_stream_init(pointerof(os), stream_serial)
                 raise CodecError.new("ogg_stream_init failed (err=#{rc})") if rc != 0
                 begin
                   encode_packets(buffer, io, pointerof(vd), pointerof(vc), pointerof(vb), pointerof(os))
@@ -196,6 +231,83 @@ module Chime
         ensure
           LibVorbis.vorbis_info_clear(pointerof(vi))
         end
+      end
+
+      private def self.extract_loop_region(vc_ptr : LibVorbis::VorbisComment*, frames : Int64) : LoopRegion?
+        return if vc_ptr.null?
+        vc = vc_ptr.value
+        return if vc.comments <= 0 || vc.user_comments.null? || vc.comment_lengths.null?
+
+        loop_start : Int64? = nil
+        loop_length : Int64? = nil
+        loop_end : Int64? = nil
+
+        vc.comments.times do |idx|
+          len = vc.comment_lengths[idx]
+          next if len <= 0
+          ptr = vc.user_comments[idx]
+          next if ptr.null?
+          tag = String.new(Slice(UInt8).new(ptr, len))
+          if eq_idx = tag.index('=')
+            key = tag[0...eq_idx].strip.upcase
+            val = tag[(eq_idx + 1)..].strip
+            case key
+            when "LOOPSTART"  then loop_start = val.to_i64?
+            when "LOOPLENGTH" then loop_length = val.to_i64?
+            when "LOOPEND"    then loop_end = val.to_i64?
+            end
+          end
+        end
+
+        start_f = loop_start
+        return unless start_f && start_f >= 0
+        end_f = if len_f = loop_length
+                  start_f + len_f
+                elsif e_f = loop_end
+                  e_f
+                end
+        return unless end_f && end_f >= start_f
+
+        clamped_start = Math.min(start_f, frames)
+        clamped_end = Math.min(end_f, frames)
+        return if clamped_end < clamped_start
+        LoopRegion.new(clamped_start, clamped_end)
+      end
+
+      private def self.derive_serial(
+        buffer : AudioBuffer,
+        quality : Float32,
+        loop_region : LoopRegion? = nil,
+        comments : Hash(String, String)? = nil,
+      ) : Int32
+        digest = Digest::SHA256.new
+        header = IO::Memory.new(36)
+        header.write_bytes(buffer.channels, IO::ByteFormat::LittleEndian)
+        header.write_bytes(buffer.sample_rate, IO::ByteFormat::LittleEndian)
+        header.write_bytes(buffer.frames.to_i64, IO::ByteFormat::LittleEndian)
+        header.write_bytes(quality, IO::ByteFormat::LittleEndian)
+        if lr = loop_region
+          header.write_bytes(1_u8, IO::ByteFormat::LittleEndian)
+          header.write_bytes(lr.start_frame, IO::ByteFormat::LittleEndian)
+          header.write_bytes(lr.end_frame, IO::ByteFormat::LittleEndian)
+        else
+          header.write_bytes(0_u8, IO::ByteFormat::LittleEndian)
+        end
+        digest.update(header.to_slice)
+        if extra = comments
+          extra.keys.sort!.each do |key|
+            digest.update(key)
+            digest.update("=")
+            digest.update(extra[key])
+            digest.update("\0")
+          end
+        end
+        unless buffer.samples.empty?
+          raw_bytes = Slice(UInt8).new(buffer.samples.to_unsafe.as(UInt8*), buffer.samples.size * sizeof(Float32))
+          digest.update(raw_bytes)
+        end
+        sum = digest.final
+        (IO::ByteFormat::LittleEndian.decode(UInt32, sum[0, 4]) & 0x7FFF_FFFF_u32).to_i32
       end
 
       private def self.encode_packets(

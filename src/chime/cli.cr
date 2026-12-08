@@ -19,14 +19,17 @@ module Chime
       rest = args[1..]
 
       case cmd
-      when "inspect" then handle_inspect(rest, stdout)
-      when "cook"    then handle_cook(rest, stdout)
-      when "check"   then handle_check(rest, stdout)
+      when "inspect"          then handle_inspect(rest, stdout)
+      when "cook"             then handle_cook(rest, stdout)
+      when "check"            then handle_check(rest, stdout)
+      when "godot-imports"    then handle_godot_imports(rest, stdout)
+      when "godot-randomizer" then handle_godot_randomizer(rest, stdout)
+      when "audit-dups"       then handle_audit_dups(rest, stdout)
       else
         stderr.puts "Unknown command '#{cmd}'. Run 'chime --help' for usage."
         1
       end
-    rescue ex : Chime::Error | OptionParser::Exception
+    rescue ex : Chime::Error | OptionParser::Exception | ArgumentError
       stderr.puts "Error: #{ex.message}"
       1
     end
@@ -36,9 +39,12 @@ module Chime
         chime #{Chime::VERSION} — audio pipeline & Godot 4 validator
 
         Commands:
-          inspect   Inspect container metadata and optional PCM signal metrics
-          cook      Process and encode WAV/OGG audio with DSP normalization and loop crossfade
-          check     Validate audio budgets and Godot 4 .import sidecars
+          inspect           Inspect container metadata and optional PCM signal metrics
+          cook              Process and encode WAV/OGG audio with DSP normalization and loop crossfade
+          check             Validate audio budgets and Godot 4 .import sidecars
+          godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import sidecar settings
+          godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files for variation sets
+          audit-dups        Detect exact PCM and acoustically equivalent duplicate audio files
         HELP
     end
 
@@ -46,31 +52,32 @@ module Chime
       with_metrics = false
       json_output = false
       help_requested = false
+      jobs = Parallel.default_jobs
       paths = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime inspect <file...> [--metrics] [--json]"
-        opts.on("--metrics", "Decode PCM and compute peak, RMS, LUFS, DC, and silence") { with_metrics = true }
+        opts.banner = "Usage: chime inspect <paths...> [--metrics] [--jobs N] [--json]"
+        opts.on("--metrics", "Decode PCM and compute peak, true peak, RMS, LUFS, LRA, DC, silence, and loop seam") { with_metrics = true }
+        opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| paths.concat(unknown) }
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("chime inspect requires at least one file path") if paths.empty?
+      raise ValidationError.new("chime inspect requires at least one file or directory path") if paths.empty?
 
-      reports = paths.map do |path|
-        with_metrics ? Chime.analyze_file(path) : InspectReport.new(info: Chime.inspect_file(path))
-      end
+      reports = Inspector.inspect_paths(paths, with_metrics: with_metrics, jobs: jobs)
 
       if json_output
         stdout.puts(reports.size == 1 ? reports[0].to_pretty_json : reports.to_pretty_json)
       else
         reports.each do |rep|
           info = rep.info
-          stdout.puts "#{info.path || "<buffer>"}: #{info.format.upcase} #{info.sample_rate}Hz #{info.channels}ch #{info.duration_sec.round(3)}s (#{info.file_size} B disk, #{info.decoded_ram_bytes} B PCM)"
+          loop_str = info.loop_region.try { |region| " loop=[#{region.start_frame},#{region.end_frame})" } || ""
+          stdout.puts "#{info.path || "<buffer>"}: #{info.format.label.upcase} #{info.sample_rate}Hz #{info.channels}ch #{info.duration_sec.round(3)}s (#{info.file_size} B disk, #{info.decoded_ram_bytes} B PCM#{loop_str})"
           if m = rep.metrics
-            stdout.puts "  peak=#{m.peak_dbfs.round(2)} dBFS  rms=#{m.rms_dbfs.round(2)} dBFS  lufs=#{m.integrated_lufs.round(2)}  dc=#{m.dc_offset.round(4)}  clips=#{m.clipping_samples}"
+            stdout.puts "  peak=#{m.peak_dbfs.round(2)} dBFS  tp=#{m.true_peak_dbtp.round(2)} dBTP  rms=#{m.rms_dbfs.round(2)} dBFS  lufs=#{m.integrated_lufs.round(2)}  lra=#{m.loudness_range_lu.round(2)} LU  dc=#{m.dc_offset.round(4)}  clips=#{m.clipping_samples}"
           end
         end
       end
@@ -82,37 +89,64 @@ module Chime
       opts_cfg = CookOptions.new
       json_output = false
       help_requested = false
+      jobs = Parallel.default_jobs
       inputs = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime cook <input> -o <output> [options]"
-        opts.on("-o PATH", "--output PATH", "Output file path") { |v| out_path = v }
+        opts.banner = "Usage: chime cook <input_file_or_dir> -o <output_file_or_dir> [options]"
+        opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
         opts.on("--format FMT", "Output format: ogg or wav") { |v| opts_cfg.format = Format.parse(v) }
         opts.on("--quality Q", "Vorbis quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
         opts.on("--bit-depth BITS", "WAV bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
         opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32 }
         opts.on("--mono", "Downmix to mono") { opts_cfg.channels = 1 }
+        opts.on("--auto-mono", "Collapse fake-stereo (dual-mono) inputs to mono") { opts_cfg.auto_mono = true }
+        opts.on("--highpass HZ", "Apply 2nd-order Butterworth high-pass filter") { |v| opts_cfg.highpass_hz = v.to_f64 }
+        opts.on("--no-dc-removal", "Disable DC offset removal") { opts_cfg.remove_dc = false }
+        opts.on("--fade-in MS", "Raised-cosine fade-in duration in ms") { |v| opts_cfg.fade_in_ms = v.to_f64 }
+        opts.on("--fade-out MS", "Raised-cosine fade-out duration in ms") { |v| opts_cfg.fade_out_ms = v.to_f64 }
         opts.on("--target-lufs DB", "Normalize loudness in LUFS") { |v| opts_cfg.target_lufs = v.to_f64 }
         opts.on("--target-peak DB", "Normalize sample peak in dBFS") { |v| opts_cfg.target_peak_db = v.to_f64 }
         opts.on("--ceiling DB", "Limiter ceiling in dBFS") { |v| opts_cfg.ceiling_db = v.to_f64 }
+        opts.on("--no-limiter", "Disable ceiling peak limiter") { opts_cfg.ceiling_db = nil }
+        opts.on("--dither", "Apply deterministic TPDF dither when encoding 16-bit WAV") { opts_cfg.dither = true }
+        opts.on("--no-preserve-loops", "Do not copy WAV/OGG loop markers to output") { opts_cfg.preserve_loop_markers = false }
+        opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }
         opts.on("--trim-silence", "Trim leading/trailing silence") { opts_cfg.trim_silence = true }
+        opts.on("--trim-threshold DB", "Silence trim threshold in dBFS") { |v| opts_cfg.trim_threshold_db = v.to_f64 }
+        opts.on("--trim-pad MS", "Silence trim padding in ms") { |v| opts_cfg.trim_pad_ms = v.to_f64 }
+        opts.on("--trim-fade MS", "Silence trim edge fade in ms") { |v| opts_cfg.trim_fade_ms = v.to_f64 }
         opts.on("--loop-crossfade MS", "Equal-power loop crossfade in ms") { |v| opts_cfg.loop_crossfade_ms = v.to_f64 }
+        opts.on("--auto-loop-crossfade MS", "Auto crossfade for *_loop files in ms") { |v| opts_cfg.auto_loop_crossfade_ms = v.to_f64 }
+        opts.on("--jobs N", "Parallel worker jobs for directory cook (default: #{Parallel.default_jobs})") { |v| jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| inputs.concat(unknown) }
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("chime cook requires exactly one input file") unless inputs.size == 1
+      raise ValidationError.new("chime cook requires exactly one input file or directory") unless inputs.size == 1
       dest = out_path
       raise ValidationError.new("chime cook requires -o / --output") unless dest
 
-      result = Cooker.cook_file(inputs[0], dest, opts_cfg)
-      if json_output
-        stdout.puts result.to_pretty_json
+      input = inputs[0]
+      if Dir.exists?(input)
+        results = Cooker.cook_directory(input, dest, opts_cfg, jobs: jobs)
+        if json_output
+          stdout.puts results.to_pretty_json
+        else
+          results.each do |res|
+            stdout.puts "Cooked #{res.input_path} -> #{res.output_path} (#{res.info.sample_rate}Hz #{res.info.channels}ch, #{res.metrics.integrated_lufs.round(2)} LUFS, peak #{res.metrics.peak_dbfs.round(2)} dBFS, tp #{res.metrics.true_peak_dbtp.round(2)} dBTP)"
+          end
+        end
       else
-        stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.info.sample_rate}Hz #{result.info.channels}ch, #{result.metrics.integrated_lufs.round(2)} LUFS, peak #{result.metrics.peak_dbfs.round(2)} dBFS)"
+        result = Cooker.cook_file(input, dest, opts_cfg)
+        if json_output
+          stdout.puts result.to_pretty_json
+        else
+          stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.info.sample_rate}Hz #{result.info.channels}ch, #{result.metrics.integrated_lufs.round(2)} LUFS, peak #{result.metrics.peak_dbfs.round(2)} dBFS, tp #{result.metrics.true_peak_dbtp.round(2)} dBTP)"
+        end
       end
       0
     end
@@ -132,11 +166,22 @@ module Chime
         opts.on("--sample-rate HZ", "Required sample rate") { |v| cfg.expected_sample_rate = v.to_i32 }
         opts.on("--channels N", "Required channel count") { |v| cfg.expected_channels = v.to_i32 }
         opts.on("--mono", "Require mono audio") { cfg.require_mono = true }
-        opts.on("--max-peak DB", "Maximum peak dBFS") { |v| cfg.max_peak_db = v.to_f64 }
+        opts.on("--max-peak DB", "Maximum sample peak dBFS") { |v| cfg.max_peak_db = v.to_f64 }
+        opts.on("--max-true-peak DB", "Maximum 4x oversampled true peak dBTP") { |v| cfg.max_true_peak_dbtp = v.to_f64 }
         opts.on("--min-lufs DB", "Minimum integrated LUFS") { |v| cfg.min_lufs = v.to_f64 }
         opts.on("--max-lufs DB", "Maximum integrated LUFS") { |v| cfg.max_lufs = v.to_f64 }
+        opts.on("--min-rms DB", "Minimum RMS dBFS") { |v| cfg.min_rms_db = v.to_f64 }
+        opts.on("--max-rms DB", "Maximum RMS dBFS") { |v| cfg.max_rms_db = v.to_f64 }
         opts.on("--forbid-clipping", "Fail on clipping samples") { cfg.forbid_clipping = true }
-        opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = v }
+        opts.on("--max-dc FLOAT", "Maximum absolute DC offset") { |v| cfg.max_dc_offset = v.to_f64 }
+        opts.on("--max-leading-silence MS", "Maximum leading silence in ms") { |v| cfg.max_leading_silence_ms = v.to_f64 }
+        opts.on("--max-trailing-silence MS", "Maximum trailing silence in ms") { |v| cfg.max_trailing_silence_ms = v.to_f64 }
+        opts.on("--forbid-fake-stereo", "Fail on dual-mono (identical L/R) stereo audio") { cfg.forbid_fake_stereo = true }
+        opts.on("--min-phase-correlation FLOAT", "Minimum stereo L/R phase correlation [-1..1]") { |v| cfg.min_stereo_correlation = v.to_f64 }
+        opts.on("--max-loop-seam DB", "Maximum loop wrap discontinuity dBFS on *_loop files") { |v| cfg.max_loop_seam_db = v.to_f64 }
+        opts.on("--max-lra LU", "Maximum EBU R128 loudness range in LU") { |v| cfg.max_lra_lu = v.to_f64 }
+        opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = Target.parse(v) }
+        opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| cfg.jobs = v.to_i32 }
         opts.on("--strict", "Treat warnings as errors") { cfg.strict = true }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
@@ -153,11 +198,129 @@ module Chime
         status = report.passed? ? "PASSED" : "FAILED"
         stdout.puts "Chime check #{status}: #{report.files_checked} file(s), #{report.error_count} error(s), #{report.warning_count} warning(s)"
         report.issues.each do |issue|
-          stdout.puts "  [#{issue.severity}] #{issue.rule} (#{issue.path}): #{issue.message}"
+          stdout.puts "  [#{issue.severity.label}] #{issue.rule} (#{issue.path}): #{issue.message}"
         end
       end
 
       report.passed? ? 0 : 2
+    end
+
+    private def self.handle_godot_imports(args : Array(String), stdout : IO) : Int32
+      opts_cfg = Godot::ImportEnforcer::Options.new
+      json_output = false
+      help_requested = false
+      paths = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--wav-compress MODE] [--jobs N] [--json]"
+        opts.on("--check", "Verify .import files without modifying; exit 2 on non-compliance") { opts_cfg.check = true }
+        opts.on("--dry-run", "Report changes without writing .import files") { opts_cfg.dry_run = true }
+        opts.on("--wav-compress MODE", "Godot WAV compress/mode for large WAVs (default: 2 = QOA)") { |v| opts_cfg.large_wav_compress_mode = v.to_i32 }
+        opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| opts_cfg.jobs = v.to_i32 }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| paths.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("chime godot-imports requires at least one path") if paths.empty?
+
+      report = Godot::ImportEnforcer.run(paths, opts_cfg)
+      if json_output
+        stdout.puts report.to_pretty_json
+      else
+        verb = (opts_cfg.check? || opts_cfg.dry_run?) ? "would modify" : "modified"
+        stdout.puts "Godot audio imports: #{report.total_files} total, #{report.compliant_files} compliant, #{report.modified_files} #{verb}, #{report.missing_asset_files} dangling"
+        report.modified_paths.each { |path| stdout.puts "  ~ #{path}" }
+        report.missing_asset_paths.each { |path| stdout.puts "  ! missing backing audio: #{path}" }
+      end
+
+      report.passed? ? 0 : 2
+    end
+
+    private def self.handle_godot_randomizer(args : Array(String), stdout : IO) : Int32
+      res_root : String? = nil
+      out_dir : String? = nil
+      mode = Godot::RandomizerEmitter::PlaybackMode::RandomNoRepeats
+      random_pitch = 1.1
+      random_volume_db = 0.0
+      min_group = 2
+      json_output = false
+      help_requested = false
+      dirs = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime godot-randomizer <dir> --res-root <root> [-o <out_dir>] [options]"
+        opts.on("--res-root PATH", "Godot project res:// root directory") { |v| res_root = v }
+        opts.on("-o PATH", "--output PATH", "Output directory for .tres resources (default: input dir)") { |v| out_dir = v }
+        opts.on("--mode MODE", "Playback mode: random_no_repeats, random, or sequential") { |v| mode = Godot::RandomizerEmitter::PlaybackMode.parse(v) }
+        opts.on("--random-pitch F", "Pitch randomization factor >= 1.0 (default: 1.1)") { |v| random_pitch = v.to_f64 }
+        opts.on("--random-volume-db DB", "Random volume offset in dB (default: 0.0)") { |v| random_volume_db = v.to_f64 }
+        opts.on("--min-group N", "Minimum variation count per group (default: 2)") { |v| min_group = v.to_i32 }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| dirs.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("chime godot-randomizer requires exactly one audio directory") unless dirs.size == 1
+      root = res_root
+      raise ValidationError.new("chime godot-randomizer requires --res-root") unless root
+
+      opts_cfg = Godot::RandomizerEmitter::Options.new(
+        playback_mode: mode,
+        random_pitch: random_pitch,
+        random_volume_offset_db: random_volume_db,
+        min_group_size: min_group
+      )
+      written = Godot::RandomizerEmitter.emit_for_directory(dirs[0], root, output_dir: out_dir, options: opts_cfg)
+
+      if json_output
+        stdout.puts written.to_pretty_json
+      else
+        stdout.puts "Emitted #{written.size} AudioStreamRandomizer resource(s):"
+        written.each { |path| stdout.puts "  #{path}" }
+      end
+      0
+    end
+
+    private def self.handle_audit_dups(args : Array(String), stdout : IO) : Int32
+      mode = Deduplicator::Mode::Acoustic
+      min_bytes = 0_i64
+      similarity = 0.985
+      jobs = Parallel.default_jobs
+      json_output = false
+      help_requested = false
+      paths = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime audit-dups <paths...> [--mode acoustic|exact] [--min-bytes N] [--jobs N] [--json]"
+        opts.on("--mode MODE", "Deduplication mode: acoustic or exact (default: acoustic)") { |v| mode = Deduplicator::Mode.parse(v) }
+        opts.on("--min-bytes N", "Minimum file size in bytes to scan (default: 0)") { |v| min_bytes = v.to_i64 }
+        opts.on("--similarity F", "Acoustic similarity threshold [0..1] (default: 0.985)") { |v| similarity = v.to_f64 }
+        opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| jobs = v.to_i32 }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| paths.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("chime audit-dups requires at least one path") if paths.empty?
+
+      report = Deduplicator.run(paths, mode: mode, min_bytes: min_bytes, similarity_threshold: similarity, jobs: jobs)
+      if json_output
+        stdout.puts report.to_pretty_json
+      else
+        stdout.puts "Duplicate audio audit (#{report.mode.label}): #{report.total_files} file(s), #{report.duplicate_groups} group(s), #{report.wasted_disk_bytes} B disk wasted, #{report.wasted_ram_bytes} B PCM RAM wasted"
+        report.groups.each do |grp|
+          stdout.puts "  group (#{grp.occurrences.size} copies, #{grp.wasted_disk_bytes} B disk wasted):"
+          grp.occurrences.each do |occ|
+            stdout.puts "    - #{occ.path} (#{occ.format.label}, #{occ.file_size} B, sim=#{occ.similarity})"
+          end
+        end
+      end
+
+      report.duplicate_groups == 0 ? 0 : 2
     end
   end
 end

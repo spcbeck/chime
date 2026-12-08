@@ -23,10 +23,12 @@ module Chime
       format : Format = Format::OGG,
       quality : Float32 = 0.6_f32,
       bit_depth : Int32 = 16,
+      dither : Bool = false,
+      loop_region : LoopRegion? = nil,
     ) : Nil
       case format
-      when .wav? then WAV.encode(buffer, io, bit_depth: bit_depth)
-      when .ogg? then Vorbis.encode(buffer, io, quality: quality)
+      when .wav? then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
+      when .ogg? then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
       else            raise FormatError.new("Unsupported audio format #{format}")
       end
     end
@@ -36,9 +38,11 @@ module Chime
       format : Format = Format::OGG,
       quality : Float32 = 0.6_f32,
       bit_depth : Int32 = 16,
+      dither : Bool = false,
+      loop_region : LoopRegion? = nil,
     ) : Bytes
       io = IO::Memory.new
-      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth)
+      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
       io.to_slice
     end
 

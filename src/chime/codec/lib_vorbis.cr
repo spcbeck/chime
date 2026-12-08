@@ -161,6 +161,7 @@ module Chime
       fun ov_open_callbacks(datasource : Void*, vf : OggVorbisFile*, initial : UInt8*, ibytes : LibC::Long, callbacks : OvCallbacks) : Int32
       fun ov_clear(vf : OggVorbisFile*) : Int32
       fun ov_info(vf : OggVorbisFile*, link : Int32) : VorbisInfo*
+      fun ov_comment(vf : OggVorbisFile*, link : Int32) : VorbisComment*
       fun ov_pcm_total(vf : OggVorbisFile*, i : Int32) : Int64
       fun ov_time_total(vf : OggVorbisFile*, i : Int32) : Float64
       fun ov_bitrate(vf : OggVorbisFile*, i : Int32) : LibC::Long

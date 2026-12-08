@@ -58,6 +58,42 @@ module Chime
         AudioBuffer.new(dst, 2, buffer.sample_rate)
       end
 
+      def self.fake_stereo?(buffer : AudioBuffer, tolerance_db : Float64 = -50.0) : Bool
+        return false unless buffer.channels == 2
+        frames = buffer.frames
+        return true if frames == 0
+
+        samples = buffer.samples
+        max_diff = 0.0
+        sum_sig_sq = 0.0
+        sum_diff_sq = 0.0
+
+        f_idx = 0
+        while f_idx < frames
+          base = f_idx * 2
+          left = samples[base].to_f64
+          right = samples[base + 1].to_f64
+          diff = (left - right).abs
+          max_diff = diff if diff > max_diff
+          mid = 0.5 * (left + right)
+          sum_sig_sq += mid * mid
+          sum_diff_sq += diff * diff
+          f_idx += 1
+        end
+
+        return true if max_diff <= 1e-4
+
+        sig_rms = Math.sqrt(sum_sig_sq / frames.to_f64)
+        diff_rms = Math.sqrt(sum_diff_sq / frames.to_f64)
+        return false if sig_rms <= 1e-8
+
+        (diff_rms / sig_rms) <= Analyzer.db_to_linear(tolerance_db)
+      end
+
+      def self.auto_mono(buffer : AudioBuffer, tolerance_db : Float64 = -50.0) : AudioBuffer
+        fake_stereo?(buffer, tolerance_db) ? to_mono(buffer) : buffer.clone
+      end
+
       def self.convert(buffer : AudioBuffer, target_channels : Int32) : AudioBuffer
         case target_channels
         when 1 then to_mono(buffer)

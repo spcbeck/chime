@@ -2,22 +2,7 @@ require "json"
 
 module Chime
   module Checker
-    struct Issue
-      include JSON::Serializable
-
-      getter path : String
-      getter rule : String
-      getter severity : String
-      getter message : String
-
-      def initialize(
-        @path : String,
-        @rule : String,
-        @severity : String,
-        @message : String,
-      )
-      end
-    end
+    alias Issue = AuditIssue
 
     struct Config
       property max_duration_sec : Float64?
@@ -28,14 +13,22 @@ module Chime
       property expected_channels : Int32?
       property? require_mono : Bool
       property max_peak_db : Float64?
+      property max_true_peak_dbtp : Float64?
       property min_lufs : Float64?
       property max_lufs : Float64?
       property min_rms_db : Float64?
       property max_rms_db : Float64?
       property? forbid_clipping : Bool
       property max_dc_offset : Float64?
-      property target : String?
+      property max_leading_silence_ms : Float64?
+      property max_trailing_silence_ms : Float64?
+      property? forbid_fake_stereo : Bool
+      property min_stereo_correlation : Float64?
+      property max_loop_seam_db : Float64?
+      property max_lra_lu : Float64?
+      property target : Target?
       property? strict : Bool
+      property jobs : Int32
 
       def initialize(
         @max_duration_sec : Float64? = nil,
@@ -46,25 +39,40 @@ module Chime
         @expected_channels : Int32? = nil,
         @require_mono : Bool = false,
         @max_peak_db : Float64? = nil,
+        @max_true_peak_dbtp : Float64? = nil,
         @min_lufs : Float64? = nil,
         @max_lufs : Float64? = nil,
         @min_rms_db : Float64? = nil,
         @max_rms_db : Float64? = nil,
         @forbid_clipping : Bool = false,
         @max_dc_offset : Float64? = nil,
-        @target : String? = nil,
+        @max_leading_silence_ms : Float64? = nil,
+        @max_trailing_silence_ms : Float64? = nil,
+        @forbid_fake_stereo : Bool = false,
+        @min_stereo_correlation : Float64? = nil,
+        @max_loop_seam_db : Float64? = nil,
+        @max_lra_lu : Float64? = nil,
+        @target : Target? = nil,
         @strict : Bool = false,
+        @jobs : Int32 = Parallel.default_jobs,
       )
       end
 
       def needs_signal_analysis? : Bool
         !@max_peak_db.nil? ||
+          !@max_true_peak_dbtp.nil? ||
           !@min_lufs.nil? ||
           !@max_lufs.nil? ||
           !@min_rms_db.nil? ||
           !@max_rms_db.nil? ||
           @forbid_clipping ||
-          !@max_dc_offset.nil?
+          !@max_dc_offset.nil? ||
+          !@max_leading_silence_ms.nil? ||
+          !@max_trailing_silence_ms.nil? ||
+          @forbid_fake_stereo ||
+          !@min_stereo_correlation.nil? ||
+          !@max_loop_seam_db.nil? ||
+          !@max_lra_lu.nil?
       end
     end
 
@@ -75,28 +83,29 @@ module Chime
       getter error_count : Int32
       getter warning_count : Int32
       getter? passed : Bool
-      getter issues : Array(Issue)
+      getter issues : Array(AuditIssue)
 
       def initialize(
         @files_checked : Int32,
         @error_count : Int32,
         @warning_count : Int32,
         @passed : Bool,
-        @issues : Array(Issue),
+        @issues : Array(AuditIssue),
       )
       end
     end
 
     def self.run(paths : Array(String), config : Config = Config.new) : Report
-      files = collect_audio_files(paths)
-      issues = [] of Issue
-
-      files.each do |path|
-        check_file(path, config, issues)
+      files = Inspector.collect_files(paths)
+      per_file_issues = Parallel.map(files, jobs: config.jobs) do |path|
+        check_file(path, config)
       end
 
-      error_count = issues.count { |issue| issue.severity == "error" }
-      warning_count = issues.count { |issue| issue.severity == "warning" }
+      issues = [] of AuditIssue
+      per_file_issues.each { |file_issues| issues.concat(file_issues) }
+
+      error_count = issues.count(&.severity.error?)
+      warning_count = issues.count(&.severity.warning?)
       passed = error_count == 0 && (!config.strict? || warning_count == 0)
 
       Report.new(
@@ -108,47 +117,48 @@ module Chime
       )
     end
 
-    private def self.check_file(path : String, config : Config, issues : Array(Issue)) : Nil
+    private def self.check_file(path : String, config : Config) : Array(AuditIssue)
+      issues = [] of AuditIssue
       info = Chime.inspect_file(path)
 
       if max_dur = config.max_duration_sec
         if info.duration_sec > max_dur
-          issues << Issue.new(path, "chime.max_duration", "error", "Duration #{info.duration_sec.round(3)}s exceeds max #{max_dur}s")
+          issues << AuditIssue.new(path, "chime.max_duration", Severity::Error, "Duration #{info.duration_sec.round(3)}s exceeds max #{max_dur}s")
         end
       end
 
       if min_dur = config.min_duration_sec
         if info.duration_sec < min_dur
-          issues << Issue.new(path, "chime.min_duration", "error", "Duration #{info.duration_sec.round(3)}s is below min #{min_dur}s")
+          issues << AuditIssue.new(path, "chime.min_duration", Severity::Error, "Duration #{info.duration_sec.round(3)}s is below min #{min_dur}s")
         end
       end
 
       if max_fs = config.max_file_size
         if info.file_size > max_fs
-          issues << Issue.new(path, "chime.max_file_size", "error", "Disk size #{info.file_size} bytes exceeds max #{max_fs} bytes")
+          issues << AuditIssue.new(path, "chime.max_file_size", Severity::Error, "Disk size #{info.file_size} bytes exceeds max #{max_fs} bytes")
         end
       end
 
       if max_ram = config.max_ram_bytes
         if info.decoded_ram_bytes > max_ram
-          issues << Issue.new(path, "chime.max_ram", "error", "Decoded PCM RAM #{info.decoded_ram_bytes} bytes exceeds max #{max_ram} bytes")
+          issues << AuditIssue.new(path, "chime.max_ram", Severity::Error, "Decoded PCM RAM #{info.decoded_ram_bytes} bytes exceeds max #{max_ram} bytes")
         end
       end
 
       if exp_sr = config.expected_sample_rate
         if info.sample_rate != exp_sr
-          issues << Issue.new(path, "chime.sample_rate", "error", "Sample rate #{info.sample_rate} Hz != expected #{exp_sr} Hz")
+          issues << AuditIssue.new(path, "chime.sample_rate", Severity::Error, "Sample rate #{info.sample_rate} Hz != expected #{exp_sr} Hz")
         end
       end
 
       if exp_ch = config.expected_channels
         if info.channels != exp_ch
-          issues << Issue.new(path, "chime.channels", "error", "Channel count #{info.channels} != expected #{exp_ch}")
+          issues << AuditIssue.new(path, "chime.channels", Severity::Error, "Channel count #{info.channels} != expected #{exp_ch}")
         end
       end
 
       if config.require_mono? && info.channels != 1
-        issues << Issue.new(path, "chime.require_mono", "error", "Audio has #{info.channels} channel(s); mono required")
+        issues << AuditIssue.new(path, "chime.require_mono", Severity::Error, "Audio has #{info.channels} channel(s); mono required")
       end
 
       if config.needs_signal_analysis?
@@ -157,78 +167,98 @@ module Chime
 
         if max_pk = config.max_peak_db
           if metrics.peak_dbfs > max_pk
-            issues << Issue.new(path, "chime.max_peak_db", "error", "Peak #{metrics.peak_dbfs.round(2)} dBFS exceeds ceiling #{max_pk} dBFS")
+            issues << AuditIssue.new(path, "chime.max_peak_db", Severity::Error, "Peak #{metrics.peak_dbfs.round(2)} dBFS exceeds ceiling #{max_pk} dBFS")
+          end
+        end
+
+        if max_tp = config.max_true_peak_dbtp
+          if metrics.true_peak_dbtp > max_tp
+            issues << AuditIssue.new(path, "chime.max_true_peak_dbtp", Severity::Error, "True peak #{metrics.true_peak_dbtp.round(2)} dBTP exceeds ceiling #{max_tp} dBTP")
           end
         end
 
         if config.forbid_clipping? && metrics.clipping_samples > 0
-          issues << Issue.new(path, "chime.clipping", "error", "Detected #{metrics.clipping_samples} clipping sample(s) (|x| >= 0.9999)")
+          issues << AuditIssue.new(path, "chime.clipping", Severity::Error, "Detected #{metrics.clipping_samples} clipping sample(s) (|x| >= 0.9999)")
         end
 
         if min_l = config.min_lufs
           if metrics.integrated_lufs < min_l
-            issues << Issue.new(path, "chime.min_lufs", "error", "Loudness #{metrics.integrated_lufs.round(2)} LUFS is below min #{min_l} LUFS")
+            issues << AuditIssue.new(path, "chime.min_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS is below min #{min_l} LUFS")
           end
         end
 
         if max_l = config.max_lufs
           if metrics.integrated_lufs > max_l
-            issues << Issue.new(path, "chime.max_lufs", "error", "Loudness #{metrics.integrated_lufs.round(2)} LUFS exceeds max #{max_l} LUFS")
+            issues << AuditIssue.new(path, "chime.max_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS exceeds max #{max_l} LUFS")
           end
         end
 
         if min_r = config.min_rms_db
           if metrics.rms_dbfs < min_r
-            issues << Issue.new(path, "chime.min_rms_db", "error", "RMS #{metrics.rms_dbfs.round(2)} dBFS is below min #{min_r} dBFS")
+            issues << AuditIssue.new(path, "chime.min_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS is below min #{min_r} dBFS")
           end
         end
 
         if max_r = config.max_rms_db
           if metrics.rms_dbfs > max_r
-            issues << Issue.new(path, "chime.max_rms_db", "error", "RMS #{metrics.rms_dbfs.round(2)} dBFS exceeds max #{max_r} dBFS")
+            issues << AuditIssue.new(path, "chime.max_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS exceeds max #{max_r} dBFS")
           end
         end
 
         if max_dc = config.max_dc_offset
           if metrics.dc_offset > max_dc
-            issues << Issue.new(path, "chime.dc_offset", "error", "DC offset #{metrics.dc_offset.round(4)} exceeds max #{max_dc}")
+            issues << AuditIssue.new(path, "chime.dc_offset", Severity::Error, "DC offset #{metrics.dc_offset.round(4)} exceeds max #{max_dc}")
+          end
+        end
+
+        if max_lead = config.max_leading_silence_ms
+          lead_ms = metrics.leading_silence_sec * 1000.0
+          if lead_ms > max_lead
+            issues << AuditIssue.new(path, "chime.max_leading_silence_ms", Severity::Error, "Leading silence #{lead_ms.round(2)} ms exceeds max #{max_lead} ms")
+          end
+        end
+
+        if max_trail = config.max_trailing_silence_ms
+          trail_ms = metrics.trailing_silence_sec * 1000.0
+          if trail_ms > max_trail
+            issues << AuditIssue.new(path, "chime.max_trailing_silence_ms", Severity::Error, "Trailing silence #{trail_ms.round(2)} ms exceeds max #{max_trail} ms")
+          end
+        end
+
+        if config.forbid_fake_stereo? && metrics.fake_stereo?
+          issues << AuditIssue.new(path, "chime.fake_stereo", Severity::Error, "Stereo audio has identical L/R channels (fake stereo); downmix to mono")
+        end
+
+        if min_corr = config.min_stereo_correlation
+          if corr = metrics.stereo_correlation
+            if corr < min_corr
+              issues << AuditIssue.new(path, "chime.stereo_correlation", Severity::Error, "Stereo phase correlation #{corr.round(3)} is below min #{min_corr}")
+            end
+          end
+        end
+
+        if max_seam = config.max_loop_seam_db
+          stem = File.basename(path, File.extname(path)).downcase
+          is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
+          if is_loop && metrics.loop_seam_db > max_seam
+            issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
+          end
+        end
+
+        if max_lra = config.max_lra_lu
+          if metrics.loudness_range_lu > max_lra
+            issues << AuditIssue.new(path, "chime.max_lra_lu", Severity::Error, "Loudness range #{metrics.loudness_range_lu.round(2)} LU exceeds max #{max_lra} LU")
           end
         end
       end
 
-      if config.target == "godot4"
+      if config.target.try(&.godot4?)
         issues.concat(Godot::ImportAuditor.audit(path, info))
       end
+
+      issues
     rescue ex : Chime::Error
-      issues << Issue.new(path, "chime.decode_error", "error", ex.message || "Failed to inspect audio file")
-    end
-
-    private def self.collect_audio_files(paths : Array(String)) : Array(String)
-      files = [] of String
-      paths.each do |path|
-        if File.directory?(path)
-          walk_audio(path, files)
-        elsif File.file?(path)
-          files << path
-        else
-          raise ValidationError.new("Path does not exist: #{path}")
-        end
-      end
-      files.uniq!.sort!
-      files
-    end
-
-    private def self.walk_audio(dir : String, out_files : Array(String)) : Nil
-      Dir.children(dir).sort!.each do |entry|
-        next if entry.starts_with?('.')
-        full = File.join(dir, entry)
-        next if File.symlink?(full)
-        if File.directory?(full)
-          walk_audio(full, out_files)
-        elsif File.file?(full) && Format.from_extension?(full)
-          out_files << full
-        end
-      end
+      [AuditIssue.new(path, "chime.decode_error", Severity::Error, ex.message || "Failed to inspect audio file")]
     end
   end
 end

@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native audio dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libogg-dev libvorbis-dev
+
+      - name: Install Crystal
+        uses: crystal-lang/install-crystal@v1
+
+      - name: Install shards
+        run: shards install
+
+      - name: Check formatting
+        run: crystal tool format --check src spec
+
+      - name: Run Ameba linter
+        run: |
+          git clone --depth 1 https://github.com/crystal-ameba/ameba.git /tmp/ameba
+          cd /tmp/ameba && shards build --release
+          cd "$GITHUB_WORKSPACE"
+          /tmp/ameba/bin/ameba src spec
+
+      - name: Build CLI binary
+        run: shards build --no-debug -Dexecution_context
+
+      - name: Run specs
+        run: crystal spec
+
+      - name: Run specs (-Dexecution_context)
+        run: crystal spec -Dexecution_context
