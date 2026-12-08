@@ -1,0 +1,288 @@
+require "random"
+require "./lib_vorbis"
+
+module Chime
+  module Codec
+    # In-memory OGG Vorbis decoder, encoder, and inspector backed by `libogg`/`libvorbis`.
+    module Vorbis
+      private SEEK_SET = 0
+      private SEEK_CUR = 1
+      private SEEK_END = 2
+
+      private class MemorySource
+        getter bytes : Bytes
+        property pos : Int64
+
+        def initialize(@bytes : Bytes)
+          @pos = 0_i64
+        end
+      end
+
+      private CALLBACKS = LibVorbis::OvCallbacks.new(
+        read_func: ->(ptr : Void*, size : LibC::SizeT, nmemb : LibC::SizeT, datasource : Void*) : LibC::SizeT {
+          src = Box(MemorySource).unbox(datasource)
+          req = size.to_i64 * nmemb.to_i64
+          return LibC::SizeT.new(0) if req <= 0
+          avail = src.bytes.size.to_i64 - src.pos
+          to_copy = Math.min(req, Math.max(0_i64, avail))
+          if to_copy > 0
+            dst = Slice(UInt8).new(ptr.as(UInt8*), to_copy.to_i32)
+            src.bytes[src.pos.to_i32, to_copy.to_i32].copy_to(dst)
+            src.pos += to_copy
+          end
+          LibC::SizeT.new(to_copy // size.to_i64)
+        },
+        seek_func: ->(datasource : Void*, offset : Int64, whence : Int32) : Int32 {
+          src = Box(MemorySource).unbox(datasource)
+          new_pos = case whence
+                    when SEEK_SET then offset
+                    when SEEK_CUR then src.pos + offset
+                    when SEEK_END then src.bytes.size.to_i64 + offset
+                    else               return -1
+                    end
+          return -1 if new_pos < 0 || new_pos > src.bytes.size.to_i64
+          src.pos = new_pos
+          0
+        },
+        close_func: ->(_datasource : Void*) : Int32 {
+          0
+        },
+        tell_func: ->(datasource : Void*) : LibC::Long {
+          src = Box(MemorySource).unbox(datasource)
+          LibC::Long.new(src.pos)
+        }
+      )
+
+      def self.inspect(bytes : Bytes, filename : String? = nil) : AudioInfo
+        src = MemorySource.new(bytes)
+        boxed = Box.box(src)
+        vf = LibVorbis::OggVorbisFile.new
+        rc = LibVorbis.ov_open_callbacks(boxed, pointerof(vf), Pointer(UInt8).null, LibC::Long.new(0), CALLBACKS)
+        raise FormatError.new("Failed to open OGG Vorbis stream#{filename ? " '#{filename}'" : ""} (err=#{rc})") if rc < 0
+
+        begin
+          vi_ptr = LibVorbis.ov_info(pointerof(vf), -1)
+          raise FormatError.new("Missing Vorbis info header") if vi_ptr.null?
+          vi = vi_ptr.value
+          channels = vi.channels
+          sample_rate = vi.rate.to_i32
+          frames = LibVorbis.ov_pcm_total(pointerof(vf), -1)
+          frames = 0_i64 if frames < 0
+          duration = LibVorbis.ov_time_total(pointerof(vf), -1)
+          duration = (sample_rate > 0 ? frames.to_f64 / sample_rate.to_f64 : 0.0) if duration < 0.0
+          bitrate = LibVorbis.ov_bitrate(pointerof(vf), -1).to_i64
+          bitrate = vi.bitrate_nominal.to_i64 if bitrate <= 0
+          bitrate_opt = bitrate > 0 ? bitrate : nil
+          decoded_ram = frames * channels.to_i64 * 2_i64
+
+          AudioInfo.new(
+            format: Format::OGG.label,
+            channels: channels,
+            sample_rate: sample_rate,
+            bit_depth: 16,
+            frames: frames,
+            duration_sec: duration,
+            file_size: bytes.size.to_i64,
+            decoded_ram_bytes: decoded_ram,
+            path: filename,
+            bitrate_bps: bitrate_opt
+          )
+        ensure
+          LibVorbis.ov_clear(pointerof(vf))
+          _ = src
+          _ = boxed
+        end
+      end
+
+      def self.decode(bytes : Bytes) : AudioBuffer
+        src = MemorySource.new(bytes)
+        boxed = Box.box(src)
+        vf = LibVorbis::OggVorbisFile.new
+        rc = LibVorbis.ov_open_callbacks(boxed, pointerof(vf), Pointer(UInt8).null, LibC::Long.new(0), CALLBACKS)
+        raise FormatError.new("Failed to open OGG Vorbis stream (err=#{rc})") if rc < 0
+
+        begin
+          vi_ptr = LibVorbis.ov_info(pointerof(vf), -1)
+          raise FormatError.new("Missing Vorbis info header") if vi_ptr.null?
+          vi = vi_ptr.value
+          channels = vi.channels
+          sample_rate = vi.rate.to_i32
+          raise FormatError.new("Invalid Vorbis channels=#{channels} or rate=#{sample_rate}") if channels <= 0 || sample_rate <= 0
+
+          total_frames = LibVorbis.ov_pcm_total(pointerof(vf), -1)
+          cap_samples = total_frames > 0 ? (total_frames * channels).to_i32 : (sample_rate * channels)
+          pcm_out = Array(Float32).new(cap_samples)
+          pcm_ptr = Pointer(Pointer(Float32)).null
+          current_section = 0
+
+          loop do
+            n = LibVorbis.ov_read_float(pointerof(vf), pointerof(pcm_ptr), 4096, pointerof(current_section))
+            break if n == 0
+            if n < 0
+              # OV_HOLE (-3) can occur transiently on stream boundaries; other negative values are errors.
+              next if n == -3
+              raise CodecError.new("Vorbis decode failed (err=#{n})")
+            end
+
+            frames_read = n.to_i32
+            f_idx = 0
+            while f_idx < frames_read
+              ch = 0
+              while ch < channels
+                pcm_out << pcm_ptr[ch][f_idx]
+                ch += 1
+              end
+              f_idx += 1
+            end
+          end
+
+          slice = Slice(Float32).new(pcm_out.size)
+          pcm_out.to_unsafe.copy_to(slice.to_unsafe, pcm_out.size)
+          AudioBuffer.new(slice, channels, sample_rate)
+        ensure
+          LibVorbis.ov_clear(pointerof(vf))
+          _ = src
+          _ = boxed
+        end
+      end
+
+      def self.encode(buffer : AudioBuffer, io : IO, quality : Float32 = 0.6_f32) : Nil
+        if quality < -0.1_f32 || quality > 1.0_f32
+          raise ValidationError.new("OGG Vorbis quality must be in [-0.1, 1.0] (got #{quality})")
+        end
+
+        vi = LibVorbis::VorbisInfo.new
+        LibVorbis.vorbis_info_init(pointerof(vi))
+        begin
+          rc = LibVorbis.vorbis_encode_init_vbr(
+            pointerof(vi),
+            LibC::Long.new(buffer.channels),
+            LibC::Long.new(buffer.sample_rate),
+            quality
+          )
+          raise CodecError.new("vorbis_encode_init_vbr failed (err=#{rc}) for #{buffer.channels}ch @ #{buffer.sample_rate}Hz") if rc != 0
+
+          vc = LibVorbis::VorbisComment.new
+          LibVorbis.vorbis_comment_init(pointerof(vc))
+          begin
+            LibVorbis.vorbis_comment_add_tag(pointerof(vc), "ENCODER", "chime")
+
+            vd = LibVorbis::VorbisDspState.new
+            rc = LibVorbis.vorbis_analysis_init(pointerof(vd), pointerof(vi))
+            raise CodecError.new("vorbis_analysis_init failed (err=#{rc})") if rc != 0
+            begin
+              vb = LibVorbis::VorbisBlock.new
+              rc = LibVorbis.vorbis_block_init(pointerof(vd), pointerof(vb))
+              raise CodecError.new("vorbis_block_init failed (err=#{rc})") if rc != 0
+              begin
+                os = LibVorbis::OggStreamState.new
+                serial = Random.rand(Int32::MAX)
+                rc = LibVorbis.ogg_stream_init(pointerof(os), serial)
+                raise CodecError.new("ogg_stream_init failed (err=#{rc})") if rc != 0
+                begin
+                  encode_packets(buffer, io, pointerof(vd), pointerof(vc), pointerof(vb), pointerof(os))
+                ensure
+                  LibVorbis.ogg_stream_clear(pointerof(os))
+                end
+              ensure
+                LibVorbis.vorbis_block_clear(pointerof(vb))
+              end
+            ensure
+              LibVorbis.vorbis_dsp_clear(pointerof(vd))
+            end
+          ensure
+            LibVorbis.vorbis_comment_clear(pointerof(vc))
+          end
+        ensure
+          LibVorbis.vorbis_info_clear(pointerof(vi))
+        end
+      end
+
+      private def self.encode_packets(
+        buffer : AudioBuffer,
+        io : IO,
+        vd : LibVorbis::VorbisDspState*,
+        vc : LibVorbis::VorbisComment*,
+        vb : LibVorbis::VorbisBlock*,
+        os : LibVorbis::OggStreamState*,
+      ) : Nil
+        header = LibVorbis::OggPacket.new
+        header_comm = LibVorbis::OggPacket.new
+        header_code = LibVorbis::OggPacket.new
+        rc = LibVorbis.vorbis_analysis_headerout(vd, vc, pointerof(header), pointerof(header_comm), pointerof(header_code))
+        raise CodecError.new("vorbis_analysis_headerout failed (err=#{rc})") if rc != 0
+
+        LibVorbis.ogg_stream_packetin(os, pointerof(header))
+        LibVorbis.ogg_stream_packetin(os, pointerof(header_comm))
+        LibVorbis.ogg_stream_packetin(os, pointerof(header_code))
+
+        og = LibVorbis::OggPage.new
+        op = LibVorbis::OggPacket.new
+
+        while LibVorbis.ogg_stream_flush(os, pointerof(og)) != 0
+          write_ogg_page(io, pointerof(og))
+        end
+
+        channels = buffer.channels
+        total_frames = buffer.frames
+        samples = buffer.samples
+        offset = 0
+        chunk_frames = 1024
+
+        while offset < total_frames
+          todo = Math.min(chunk_frames, total_frames - offset)
+          buf_ptr = LibVorbis.vorbis_analysis_buffer(vd, todo)
+          f_idx = 0
+          while f_idx < todo
+            base = (offset + f_idx) * channels
+            ch = 0
+            while ch < channels
+              buf_ptr[ch][f_idx] = samples[base + ch]
+              ch += 1
+            end
+            f_idx += 1
+          end
+          LibVorbis.vorbis_analysis_wrote(vd, todo)
+          drain_vorbis_blocks(vd, vb, os, pointerof(op), pointerof(og), io)
+          offset += todo
+        end
+
+        LibVorbis.vorbis_analysis_wrote(vd, 0)
+        drain_vorbis_blocks(vd, vb, os, pointerof(op), pointerof(og), io)
+      end
+
+      private def self.drain_vorbis_blocks(
+        vd : LibVorbis::VorbisDspState*,
+        vb : LibVorbis::VorbisBlock*,
+        os : LibVorbis::OggStreamState*,
+        op : LibVorbis::OggPacket*,
+        og : LibVorbis::OggPage*,
+        io : IO,
+      ) : Nil
+        while LibVorbis.vorbis_analysis_blockout(vd, vb) == 1
+          LibVorbis.vorbis_analysis(vb, Pointer(LibVorbis::OggPacket).null)
+          LibVorbis.vorbis_bitrate_addblock(vb)
+
+          while LibVorbis.vorbis_bitrate_flushpacket(vd, op) != 0
+            LibVorbis.ogg_stream_packetin(os, op)
+            loop do
+              result = LibVorbis.ogg_stream_pageout(os, og)
+              break if result == 0
+              write_ogg_page(io, og)
+              break if LibVorbis.ogg_page_eos(og) != 0
+            end
+          end
+        end
+      end
+
+      private def self.write_ogg_page(io : IO, og : LibVorbis::OggPage*) : Nil
+        hdr = og.value.header
+        hdr_len = og.value.header_len.to_i32
+        body = og.value.body
+        body_len = og.value.body_len.to_i32
+        io.write(Slice(UInt8).new(hdr, hdr_len)) if hdr_len > 0
+        io.write(Slice(UInt8).new(body, body_len)) if body_len > 0
+      end
+    end
+  end
+end

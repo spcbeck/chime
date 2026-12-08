@@ -1,0 +1,54 @@
+require "./format"
+require "./wav"
+require "./vorbis"
+
+module Chime
+  module Codec
+    def self.decode(bytes : Bytes, format : Format? = nil, filename : String? = nil) : AudioBuffer
+      fmt = format || Format.detect(bytes, filename)
+      case fmt
+      when .wav? then WAV.decode(bytes)
+      when .ogg? then Vorbis.decode(bytes)
+      else            raise FormatError.new("Unsupported audio format #{fmt}")
+      end
+    end
+
+    def self.decode(io : IO, format : Format? = nil, filename : String? = nil) : AudioBuffer
+      decode(io.getb_to_end, format, filename)
+    end
+
+    def self.encode(
+      buffer : AudioBuffer,
+      io : IO,
+      format : Format = Format::OGG,
+      quality : Float32 = 0.6_f32,
+      bit_depth : Int32 = 16,
+    ) : Nil
+      case format
+      when .wav? then WAV.encode(buffer, io, bit_depth: bit_depth)
+      when .ogg? then Vorbis.encode(buffer, io, quality: quality)
+      else            raise FormatError.new("Unsupported audio format #{format}")
+      end
+    end
+
+    def self.encode(
+      buffer : AudioBuffer,
+      format : Format = Format::OGG,
+      quality : Float32 = 0.6_f32,
+      bit_depth : Int32 = 16,
+    ) : Bytes
+      io = IO::Memory.new
+      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth)
+      io.to_slice
+    end
+
+    def self.inspect(bytes : Bytes, filename : String? = nil, format : Format? = nil) : AudioInfo
+      fmt = format || Format.detect(bytes, filename)
+      case fmt
+      when .wav? then WAV.inspect(bytes, filename)
+      when .ogg? then Vorbis.inspect(bytes, filename)
+      else            raise FormatError.new("Unsupported audio format #{fmt}")
+      end
+    end
+  end
+end

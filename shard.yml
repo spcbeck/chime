@@ -1,0 +1,15 @@
+name: chime
+version: 0.1.0
+authors:
+  - Sean Beck <spbeck@gmail.com>
+
+description: |
+  Pure-Crystal WAV & DSP audio pipeline library and CLI with native libogg/libvorbis support and Godot 4 auditing.
+
+targets:
+  chime:
+    main: src/cli.cr
+
+crystal: ">= 1.14.0"
+
+license: MIT
