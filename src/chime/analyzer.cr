@@ -106,7 +106,11 @@ module Chime
       end
     end
 
-    def self.analyze(buffer : AudioBuffer, silence_threshold_db : Float64 = -60.0) : SignalMetrics
+    def self.analyze(
+      buffer : AudioBuffer,
+      silence_threshold_db : Float64 = -60.0,
+      loop_region : LoopRegion? = nil,
+    ) : SignalMetrics
       frames = buffer.frames
       channels = buffer.channels
       samples = buffer.samples
@@ -163,7 +167,7 @@ module Chime
       lufs, lra = compute_loudness_metrics(buffer)
       true_peak_lin = Math.max(peak_lin, compute_true_peak(buffer))
       true_peak_db = linear_to_db(true_peak_lin)
-      loop_seam_db = compute_loop_seam_db(buffer)
+      loop_seam_db = compute_loop_seam_db(buffer, loop_region)
       stereo_corr, is_fake_stereo = compute_stereo_metrics(buffer)
 
       SignalMetrics.new(
@@ -253,21 +257,29 @@ module Chime
     end
 
     # Second-order wrap discontinuity level (dBFS) across the end -> start loop boundary.
-    def self.compute_loop_seam_db(buffer : AudioBuffer) : Float64
+    def self.compute_loop_seam_db(buffer : AudioBuffer, loop_region : LoopRegion? = nil) : Float64
       frames = buffer.frames
       channels = buffer.channels
       return FLOOR_DB if frames < 2
+
+      start_f, end_f = if (lr = loop_region) && lr.start_frame >= 0 && lr.end_frame > lr.start_frame + 1 && lr.end_frame <= frames
+                         {lr.start_frame.to_i32, lr.end_frame.to_i32}
+                       else
+                         {0, frames}
+                       end
+      span = end_f - start_f
+      return FLOOR_DB if span < 2
 
       samples = buffer.samples
       max_err = 0.0
 
       ch = 0
       while ch < channels
-        x0 = samples[ch].to_f64
-        xn1 = samples[(frames - 1) * channels + ch].to_f64
-        err = if frames >= 4
-                x1 = samples[channels + ch].to_f64
-                xn2 = samples[(frames - 2) * channels + ch].to_f64
+        x0 = samples[start_f * channels + ch].to_f64
+        xn1 = samples[(end_f - 1) * channels + ch].to_f64
+        err = if span >= 4
+                x1 = samples[(start_f + 1) * channels + ch].to_f64
+                xn2 = samples[(end_f - 2) * channels + ch].to_f64
                 expected_step = 0.5 * ((x1 - x0) + (xn1 - xn2))
                 ((x0 - xn1) - expected_step).abs
               else

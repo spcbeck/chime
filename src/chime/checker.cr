@@ -162,92 +162,96 @@ module Chime
       end
 
       if config.needs_signal_analysis?
-        buf = Chime.read(path)
-        metrics = Analyzer.analyze(buf)
+        if info.format.mp3? && !Codec::MP3.decode_supported?
+          issues << AuditIssue.new(path, "chime.mp3_decode_unavailable", Severity::Warning, "Skipping signal checks for MP3 (chime built without -Dwith_mpg123)")
+        else
+          buf = Chime.read(path)
+          metrics = Analyzer.analyze(buf, loop_region: info.loop_region)
 
-        if max_pk = config.max_peak_db
-          if metrics.peak_dbfs > max_pk
-            issues << AuditIssue.new(path, "chime.max_peak_db", Severity::Error, "Peak #{metrics.peak_dbfs.round(2)} dBFS exceeds ceiling #{max_pk} dBFS")
-          end
-        end
-
-        if max_tp = config.max_true_peak_dbtp
-          if metrics.true_peak_dbtp > max_tp
-            issues << AuditIssue.new(path, "chime.max_true_peak_dbtp", Severity::Error, "True peak #{metrics.true_peak_dbtp.round(2)} dBTP exceeds ceiling #{max_tp} dBTP")
-          end
-        end
-
-        if config.forbid_clipping? && metrics.clipping_samples > 0
-          issues << AuditIssue.new(path, "chime.clipping", Severity::Error, "Detected #{metrics.clipping_samples} clipping sample(s) (|x| >= 0.9999)")
-        end
-
-        if min_l = config.min_lufs
-          if metrics.integrated_lufs < min_l
-            issues << AuditIssue.new(path, "chime.min_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS is below min #{min_l} LUFS")
-          end
-        end
-
-        if max_l = config.max_lufs
-          if metrics.integrated_lufs > max_l
-            issues << AuditIssue.new(path, "chime.max_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS exceeds max #{max_l} LUFS")
-          end
-        end
-
-        if min_r = config.min_rms_db
-          if metrics.rms_dbfs < min_r
-            issues << AuditIssue.new(path, "chime.min_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS is below min #{min_r} dBFS")
-          end
-        end
-
-        if max_r = config.max_rms_db
-          if metrics.rms_dbfs > max_r
-            issues << AuditIssue.new(path, "chime.max_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS exceeds max #{max_r} dBFS")
-          end
-        end
-
-        if max_dc = config.max_dc_offset
-          if metrics.dc_offset > max_dc
-            issues << AuditIssue.new(path, "chime.dc_offset", Severity::Error, "DC offset #{metrics.dc_offset.round(4)} exceeds max #{max_dc}")
-          end
-        end
-
-        if max_lead = config.max_leading_silence_ms
-          lead_ms = metrics.leading_silence_sec * 1000.0
-          if lead_ms > max_lead
-            issues << AuditIssue.new(path, "chime.max_leading_silence_ms", Severity::Error, "Leading silence #{lead_ms.round(2)} ms exceeds max #{max_lead} ms")
-          end
-        end
-
-        if max_trail = config.max_trailing_silence_ms
-          trail_ms = metrics.trailing_silence_sec * 1000.0
-          if trail_ms > max_trail
-            issues << AuditIssue.new(path, "chime.max_trailing_silence_ms", Severity::Error, "Trailing silence #{trail_ms.round(2)} ms exceeds max #{max_trail} ms")
-          end
-        end
-
-        if config.forbid_fake_stereo? && metrics.fake_stereo?
-          issues << AuditIssue.new(path, "chime.fake_stereo", Severity::Error, "Stereo audio has identical L/R channels (fake stereo); downmix to mono")
-        end
-
-        if min_corr = config.min_stereo_correlation
-          if corr = metrics.stereo_correlation
-            if corr < min_corr
-              issues << AuditIssue.new(path, "chime.stereo_correlation", Severity::Error, "Stereo phase correlation #{corr.round(3)} is below min #{min_corr}")
+          if max_pk = config.max_peak_db
+            if metrics.peak_dbfs > max_pk
+              issues << AuditIssue.new(path, "chime.max_peak_db", Severity::Error, "Peak #{metrics.peak_dbfs.round(2)} dBFS exceeds ceiling #{max_pk} dBFS")
             end
           end
-        end
 
-        if max_seam = config.max_loop_seam_db
-          stem = File.basename(path, File.extname(path)).downcase
-          is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
-          if is_loop && metrics.loop_seam_db > max_seam
-            issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
+          if max_tp = config.max_true_peak_dbtp
+            if metrics.true_peak_dbtp > max_tp
+              issues << AuditIssue.new(path, "chime.max_true_peak_dbtp", Severity::Error, "True peak #{metrics.true_peak_dbtp.round(2)} dBTP exceeds ceiling #{max_tp} dBTP")
+            end
           end
-        end
 
-        if max_lra = config.max_lra_lu
-          if metrics.loudness_range_lu > max_lra
-            issues << AuditIssue.new(path, "chime.max_lra_lu", Severity::Error, "Loudness range #{metrics.loudness_range_lu.round(2)} LU exceeds max #{max_lra} LU")
+          if config.forbid_clipping? && metrics.clipping_samples > 0
+            issues << AuditIssue.new(path, "chime.clipping", Severity::Error, "Detected #{metrics.clipping_samples} clipping sample(s) (|x| >= 0.9999)")
+          end
+
+          if min_l = config.min_lufs
+            if metrics.integrated_lufs < min_l
+              issues << AuditIssue.new(path, "chime.min_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS is below min #{min_l} LUFS")
+            end
+          end
+
+          if max_l = config.max_lufs
+            if metrics.integrated_lufs > max_l
+              issues << AuditIssue.new(path, "chime.max_lufs", Severity::Error, "Loudness #{metrics.integrated_lufs.round(2)} LUFS exceeds max #{max_l} LUFS")
+            end
+          end
+
+          if min_r = config.min_rms_db
+            if metrics.rms_dbfs < min_r
+              issues << AuditIssue.new(path, "chime.min_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS is below min #{min_r} dBFS")
+            end
+          end
+
+          if max_r = config.max_rms_db
+            if metrics.rms_dbfs > max_r
+              issues << AuditIssue.new(path, "chime.max_rms_db", Severity::Error, "RMS #{metrics.rms_dbfs.round(2)} dBFS exceeds max #{max_r} dBFS")
+            end
+          end
+
+          if max_dc = config.max_dc_offset
+            if metrics.dc_offset > max_dc
+              issues << AuditIssue.new(path, "chime.dc_offset", Severity::Error, "DC offset #{metrics.dc_offset.round(4)} exceeds max #{max_dc}")
+            end
+          end
+
+          if max_lead = config.max_leading_silence_ms
+            lead_ms = metrics.leading_silence_sec * 1000.0
+            if lead_ms > max_lead
+              issues << AuditIssue.new(path, "chime.max_leading_silence_ms", Severity::Error, "Leading silence #{lead_ms.round(2)} ms exceeds max #{max_lead} ms")
+            end
+          end
+
+          if max_trail = config.max_trailing_silence_ms
+            trail_ms = metrics.trailing_silence_sec * 1000.0
+            if trail_ms > max_trail
+              issues << AuditIssue.new(path, "chime.max_trailing_silence_ms", Severity::Error, "Trailing silence #{trail_ms.round(2)} ms exceeds max #{max_trail} ms")
+            end
+          end
+
+          if config.forbid_fake_stereo? && metrics.fake_stereo?
+            issues << AuditIssue.new(path, "chime.fake_stereo", Severity::Error, "Stereo audio has identical L/R channels (fake stereo); downmix to mono")
+          end
+
+          if min_corr = config.min_stereo_correlation
+            if corr = metrics.stereo_correlation
+              if corr < min_corr
+                issues << AuditIssue.new(path, "chime.stereo_correlation", Severity::Error, "Stereo phase correlation #{corr.round(3)} is below min #{min_corr}")
+              end
+            end
+          end
+
+          if max_seam = config.max_loop_seam_db
+            stem = File.basename(path, File.extname(path)).downcase
+            is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
+            if is_loop && metrics.loop_seam_db > max_seam
+              issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
+            end
+          end
+
+          if max_lra = config.max_lra_lu
+            if metrics.loudness_range_lu > max_lra
+              issues << AuditIssue.new(path, "chime.max_lra_lu", Severity::Error, "Loudness range #{metrics.loudness_range_lu.round(2)} LU exceeds max #{max_lra} LU")
+            end
           end
         end
       end

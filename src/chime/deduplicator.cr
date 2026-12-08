@@ -241,8 +241,9 @@ module Chime
       started = Time.instant
       all_files = Inspector.collect_files(paths)
       eligible = min_bytes > 0 ? all_files.select { |path| File.size(path) >= min_bytes } : all_files
+      decodable = Codec::MP3.decode_supported? ? eligible : eligible.reject { |path| Format.from_extension?(path).try(&.mp3?) }
 
-      candidates = Parallel.map(eligible, jobs: jobs) do |path|
+      candidates = Parallel.map(decodable, jobs: jobs) do |path|
         info = Chime.inspect_file(path)
         buf = Chime.read(path)
         case mode
@@ -359,7 +360,9 @@ module Chime
           end
         else
           base_key = (sig_a.trimmed_duration * 10.0).round.to_i64
-          [base_key - 1_i64, base_key, base_key + 1_i64].each do |bucket_key|
+          tol = Math.max(0.05, 0.02 * sig_a.trimmed_duration)
+          span = (tol * 10.0).ceil.to_i64 + 1_i64
+          ((base_key - span)..(base_key + span)).each do |bucket_key|
             next unless bucket = dur_buckets[bucket_key]?
             bucket.each do |cand_idx|
               next if visited[cand_idx]

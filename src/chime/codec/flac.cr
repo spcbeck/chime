@@ -27,7 +27,7 @@ module Chime
         bits_per_sample : Int32,
         total_samples : Int64
 
-      private class BitReader
+      class BitReader
         getter byte_pos : Int32
         getter bit_count : Int32
 
@@ -40,8 +40,8 @@ module Chime
           @byte_pos >= @bytes.size && @bit_count == 0
         end
 
-        def read_bits(n : Int32) : UInt32
-          return 0_u32 if n == 0
+        def read_bits_u64(n : Int32) : UInt64
+          return 0_u64 if n == 0
           while @bit_count < n
             raise FormatError.new("Unexpected EOF in FLAC bitstream") if @byte_pos >= @bytes.size
             @bit_buf = (@bit_buf << 8) | @bytes[@byte_pos].to_u64
@@ -49,18 +49,24 @@ module Chime
             @bit_count += 8
           end
           shift = @bit_count - n
-          mask = n == 32 ? 0xFFFF_FFFF_u64 : ((1_u64 << n) - 1_u64)
-          val = ((@bit_buf >> shift) & mask).to_u32
+          mask = n == 64 ? UInt64::MAX : ((1_u64 << n) - 1_u64)
+          val = (@bit_buf >> shift) & mask
           @bit_count = shift
           @bit_buf &= shift == 0 ? 0_u64 : ((1_u64 << shift) - 1_u64)
           val
         end
 
+        def read_bits(n : Int32) : UInt32
+          read_bits_u64(n).to_u32
+        end
+
         def read_bits_i64(n : Int32) : Int64
           return 0_i64 if n == 0
-          raw = read_bits(n).to_i64
+          raw = read_bits_u64(n)
+          return raw.to_i64! if n >= 64
+          raw_i = raw.to_i64
           sign_bit = 1_i64 << (n - 1)
-          (raw & sign_bit) != 0 ? (raw - (1_i64 << n)) : raw
+          (raw_i & sign_bit) != 0 ? (raw_i - (1_i64 << n)) : raw_i
         end
 
         def read_unary_zeros : Int32

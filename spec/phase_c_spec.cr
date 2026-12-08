@@ -304,4 +304,70 @@ describe "Chime Phase C (AIFF, FLAC, MP3, .mp3.import, chime.yml)" do
       JSON.parse(out_io.to_s)["passed"].as_bool.should be_true
     end
   end
+
+  it "sign-extends 33-bit FLAC bitstreams, uses interior loop_region seams, separates randomizer subdirs, honors per-set strict, and expands acoustic buckets" do
+    # 1. 33-bit signed bitstream read (-1 in 33-bit two's complement = 0x1_FFFF_FFFF)
+    bytes33 = Bytes[0xFF_u8, 0xFF_u8, 0xFF_u8, 0xFF_u8, 0x80_u8]
+    reader = Chime::Codec::FLAC::BitReader.new(bytes33)
+    reader.read_bits_i64(33).should eq(-1_i64)
+
+    # 2. Interior loop_region seam check (smooth loop region despite harsh file boundaries)
+    frames = 200
+    samples = Slice(Float32).new(frames, 0.0_f32)
+    # File boundaries: sample[0] = -0.8, sample[199] = +0.8 (harsh jump at file ends)
+    samples[0] = -0.8_f32
+    samples[199] = 0.8_f32
+    # Interior loop [50, 150) has a clean continuous 0.0 signal
+    buf = Chime::AudioBuffer.new(samples, 1, 44100)
+    Chime::Analyzer.compute_loop_seam_db(buf).should be > -10.0
+    Chime::Analyzer.compute_loop_seam_db(buf, Chime::LoopRegion.new(50_i64, 150_i64)).should eq(Chime::Analyzer::FLOOR_DB)
+
+    with_temp_dir do |dir|
+      # 3. RandomizerEmitter keeps wood/step_* and stone/step_* separate and skips .flac
+      wood_dir = File.join(dir, "sfx", "wood")
+      stone_dir = File.join(dir, "sfx", "stone")
+      FileUtils.mkdir_p(wood_dir)
+      FileUtils.mkdir_p(stone_dir)
+      tone = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 1, frequency: 330.0, amplitude: 0.3_f32)
+      Chime.write(File.join(wood_dir, "step_01.ogg"), tone, format: Chime::Format::OGG)
+      Chime.write(File.join(wood_dir, "step_02.ogg"), tone, format: Chime::Format::OGG)
+      Chime.write(File.join(stone_dir, "step_01.ogg"), tone, format: Chime::Format::OGG)
+      Chime.write(File.join(stone_dir, "step_02.ogg"), tone, format: Chime::Format::OGG)
+      File.write(File.join(stone_dir, "skip_01.flac"), "stub")
+      File.write(File.join(stone_dir, "skip_02.flac"), "stub")
+
+      emitted = Chime::Godot::RandomizerEmitter.emit_for_directory(File.join(dir, "sfx"), dir)
+      emitted.map(&.sub(dir + "/", "")).should eq(["sfx/stone/step.tres", "sfx/wood/step.tres"])
+
+      # 4. Manifest#check honors per-set budgets.strict overrides
+      strict_wav = File.join(dir, "warn_set", "bad_loop.ogg")
+      FileUtils.mkdir_p(File.dirname(strict_wav))
+      Chime.write(strict_wav, tone, format: Chime::Format::OGG)
+      File.write("#{strict_wav}.import", "[remap]\nimporter=\"oggvorbisstr\"\n\n[params]\nloop=false\n")
+      m_path = File.join(dir, "chime_strict.yml")
+      File.write(m_path, <<-YAML)
+        version: 1
+        target: godot4
+        res_root: .
+        sets:
+          - name: warn_set
+            source: warn_set
+            output: warn_set
+            budgets:
+              strict: true
+        YAML
+      m = Chime::Manifest.load(m_path)
+      m.check(m_path).passed?.should be_false
+
+      # 5. Deduplicator acoustic bucket range for >10s files within 2% duration tolerance
+      long_a = Chime::AudioBuffer.sine(frames: 8000 * 18, sample_rate: 8000, channels: 1, frequency: 220.0, amplitude: 0.3_f32)
+      long_b = Chime::AudioBuffer.sine(frames: (8000 * 18.25).to_i, sample_rate: 8000, channels: 1, frequency: 220.0, amplitude: 0.3_f32)
+      dedup_dir = File.join(dir, "dedup")
+      FileUtils.mkdir_p(dedup_dir)
+      Chime.write(File.join(dedup_dir, "a.wav"), long_a, format: Chime::Format::WAV)
+      Chime.write(File.join(dedup_dir, "b.wav"), long_b, format: Chime::Format::WAV)
+      drep = Chime::Deduplicator.run([dedup_dir], mode: Chime::Deduplicator::Mode::Acoustic, similarity_threshold: 0.95, min_bytes: 0)
+      drep.duplicate_groups.should eq(1)
+    end
+  end
 end

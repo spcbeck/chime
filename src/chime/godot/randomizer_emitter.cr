@@ -126,6 +126,8 @@ module Chime
         end
       end
 
+      GODOT_AUDIO_EXTS = Set{".ogg", ".oga", ".wav", ".wave", ".mp3"}
+
       def self.write(
         output_path : String,
         stream_paths : Array(String),
@@ -135,7 +137,12 @@ module Chime
         content = emit(stream_paths, res_root, options)
         dir = File.dirname(output_path)
         Chime.mkdir_p(dir) unless dir.empty? || dir == "."
-        File.write(output_path, content)
+        tmp = File.join(dir, ".#{File.basename(output_path)}.#{Process.pid}.#{Fiber.current.object_id}.tmp")
+        File.write(tmp, content)
+        File.rename(tmp, output_path)
+      rescue ex
+        File.delete?(tmp) if tmp
+        raise ex
       end
 
       def self.emit_for_directory(
@@ -148,15 +155,28 @@ module Chime
           raise ValidationError.new("Audio directory does not exist: #{audio_dir}")
         end
 
+        audio_root = File.expand_path(audio_dir)
         dest_dir = output_dir || audio_dir
-        files = Inspector.collect_files([audio_dir])
-        groups = detect_groups(files, min_group_size: options.min_group_size)
-        written = [] of String
+        files = Inspector.collect_files([audio_dir]).select do |path|
+          GODOT_AUDIO_EXTS.includes?(File.extname(path).downcase)
+        end
 
-        groups.each do |prefix, paths|
-          tres_path = File.join(dest_dir, "#{prefix}.tres")
-          write(tres_path, paths, res_root, options)
-          written << tres_path
+        by_subdir = Hash(String, Array(String)).new { |hash, key| hash[key] = [] of String }
+        files.each do |file_path|
+          rel = Path[File.expand_path(file_path)].relative_to(Path[audio_root]).to_s.tr("\\", "/")
+          rel_dir = File.dirname(rel)
+          by_subdir[rel_dir == "." ? "" : rel_dir] << file_path
+        end
+
+        written = [] of String
+        by_subdir.keys.sort!.each do |rel_dir|
+          groups = detect_groups(by_subdir[rel_dir], min_group_size: options.min_group_size)
+          target_dir = rel_dir.empty? ? dest_dir : File.join(dest_dir, rel_dir)
+          groups.each do |prefix, paths|
+            tres_path = File.join(target_dir, "#{prefix}.tres")
+            write(tres_path, paths, res_root, options)
+            written << tres_path
+          end
         end
 
         written.sort!

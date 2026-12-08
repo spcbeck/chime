@@ -222,6 +222,7 @@ module Chime
 
       total_files = 0
       all_issues = [] of AuditIssue
+      all_passed = true
 
       @sets.each do |entry|
         out_abs = File.expand_path(entry.output, base_dir)
@@ -229,18 +230,17 @@ module Chime
         rep = Checker.run([out_abs], cfg)
         total_files += rep.files_checked
         all_issues.concat(rep.issues)
+        all_passed = false unless rep.passed?
       end
 
       error_count = all_issues.count(&.severity.error?)
       warning_count = all_issues.count(&.severity.warning?)
-      eff_strict = strict || (@defaults.try(&.budgets.try(&.strict?)) == true)
-      passed = error_count == 0 && (!eff_strict || warning_count == 0)
 
       Checker::Report.new(
         files_checked: total_files,
         error_count: error_count,
         warning_count: warning_count,
-        passed: passed,
+        passed: all_passed,
         issues: all_issues
       )
     end

@@ -4,6 +4,14 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-08
+
+### Fixed
+* `Codec::FLAC`: Added 64-bit bit-reader support and fixed 33-bit `read_bits_i64` sign extension on 32-bit joint-stereo side channels.
+* `Codec::MP3`, `Checker`, and `Deduplicator`: Exposed `MP3.decode_supported?`, reported structured `chime.mp3_decode_unavailable` warnings instead of crashing without `-Dwith_mpg123`, and skipped undecodable MP3 files in deduplication.
+* `Manifest#check`: Honored per-set `budgets.strict` overrides cleanly via `all_passed`.
+* `Analyzer` and `Godot::RandomizerEmitter`: Added `LoopRegion` support to `compute_loop_seam_db` / `Analyzer.analyze`, separated variation groups by subdirectory, filtered non-audio extensions, and made `.tres` writes atomic.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

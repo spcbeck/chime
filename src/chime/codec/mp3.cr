@@ -9,6 +9,14 @@ module Chime
       private SAMPLE_RATES_V2  = [22050, 24000, 16000]
       private SAMPLE_RATES_V25 = [11025, 12000, 8000]
 
+      def self.decode_supported? : Bool
+        {% if flag?(:with_mpg123) %}
+          true
+        {% else %}
+          false
+        {% end %}
+      end
+
       private record FrameHeader,
         mpeg1 : Bool,
         channels : Int32,
