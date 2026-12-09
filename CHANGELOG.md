@@ -4,11 +4,18 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-09
+
 ### Added
 * **4× oversampled true-peak limiting & iterative LUFS convergence:** `Transforms::Normalize.limit` now limits against 4× oversampled true peaks by default (`true_peak: true`), `Transforms::Normalize.normalize_lufs` iterates up to `max_iterations = 4` to converge transient SFX to `target_lufs` within `tolerance_lu = 0.25`, and `Cooker.cook_file` applies automatic post-encode OGG headroom backoff (`true_peak_limit`, `auto_headroom`, `--no-true-peak-limit`, `--no-auto-headroom`).
 
 ### Changed
 * **Default MP3 decoding:** Link `libmpg123` by default for out-of-the-box MP3 PCM decoding and transcoding (replacing `-Dwith_mpg123` opt-in with `-Dwithout_mpg123` opt-out).
+
+### Fixed
+* Added shared `Codec::PCM` helpers (`src/chime/codec/pcm.cr`), deterministic 24-bit dithered WAV/AIFF round-trips, and WAV/AIFF overflowing sample-count `FormatError` rejection.
+* Fixed 64-bit unaligned reads and multi-byte unary runs in `Codec::FLAC::BitReader` and preserved embedded WAV `smpl` loop markers in `Chime.analyze_file`.
+* Added LUT-accelerated `Transforms::Resample`, corrupt-audio handling in `Godot::ImportEnforcer`, and validation for negative durations and non-positive `highpass_hz` in `Manifest.load`.
 
 ## [0.3.1] - 2026-12-08
 
