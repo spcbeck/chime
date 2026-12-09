@@ -49,17 +49,38 @@ module Chime
         AudioBuffer.new(dst, buffer.channels, buffer.sample_rate)
       end
 
-      # Lookahead linked-channel envelope limiter (with optional 4x oversampled true-peak detection).
+      # Lookahead linked-channel envelope limiter (with optional 4x oversampled true-peak detection
+      # and optional loop pre-roll wrapping so limiter gain state matches at sample 0).
       def self.limit(
         buffer : AudioBuffer,
         ceiling_dbfs : Float64 = -1.0,
         release_ms : Float64 = 50.0,
         lookahead_ms : Float64 = 5.0,
         true_peak : Bool = true,
+        loop_preroll_ms : Float64? = nil,
       ) : AudioBuffer
         frames = buffer.frames
         return buffer.clone if frames == 0
 
+        if pre_ms = loop_preroll_ms
+          if pre_ms > 0.0
+            post_ms = Math.max(10.0, lookahead_ms * 2.0)
+            return Transforms::Loop.with_preroll(buffer, pre_ms, postroll_ms: post_ms) do |wrapped|
+              limit_core(wrapped, ceiling_dbfs, release_ms, lookahead_ms, true_peak)
+            end
+          end
+        end
+
+        limit_core(buffer, ceiling_dbfs, release_ms, lookahead_ms, true_peak)
+      end
+
+      private def self.limit_core(
+        buffer : AudioBuffer,
+        ceiling_dbfs : Float64,
+        release_ms : Float64,
+        lookahead_ms : Float64,
+        true_peak : Bool,
+      ) : AudioBuffer
         ceiling = Analyzer.db_to_linear(ceiling_dbfs).to_f32
         rel_samples = Math.max(1.0, buffer.sample_rate.to_f64 * (release_ms / 1000.0))
         rel_coeff = Math.exp(-1.0 / rel_samples)
@@ -191,6 +212,7 @@ module Chime
         true_peak : Bool = true,
         max_iterations : Int32 = 4,
         tolerance_lu : Float64 = 0.25,
+        loop_preroll_ms : Float64? = nil,
       ) : AudioBuffer
         raise ValidationError.new("max_iterations must be >= 1 (got #{max_iterations})") if max_iterations < 1
         raise ValidationError.new("tolerance_lu must be > 0 (got #{tolerance_lu})") if tolerance_lu <= 0.0
@@ -212,7 +234,7 @@ module Chime
 
           trial_gain_db = (total_gain_db + delta_db).clamp(-60.0, 60.0)
           gained = apply_gain_db(buffer, trial_gain_db)
-          candidate = limit(gained, ceiling_dbfs: ceil, true_peak: true_peak)
+          candidate = limit(gained, ceiling_dbfs: ceil, true_peak: true_peak, loop_preroll_ms: loop_preroll_ms)
           cand_lufs = Analyzer.compute_integrated_lufs(candidate)
 
           if iter == 0 || (cand_lufs - target_lufs).abs < (cur_lufs - target_lufs).abs - 0.05

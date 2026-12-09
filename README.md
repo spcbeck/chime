@@ -1,20 +1,21 @@
 # chime
 
-Pure-Crystal WAV, AIFF, FLAC & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` OGG Vorbis support, `libmpg123` MP3 decoding/transcoding, ITU-R BS.1770-4 loudness/true-peak/LRA analysis, deterministic OGG encoding, acoustic deduplication, `chime.yml` manifests, and **Godot 4** `.import` + `AudioStreamRandomizer` tooling.
+Pure-Crystal WAV, AIFF, FLAC & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` OGG Vorbis support, `libmpg123`/`libmp3lame` MP3 decoding and encoding, ITU-R BS.1770-4 loudness/true-peak/LRA analysis, deterministic OGG & MP3 encoding, acoustic deduplication, `chime.yml` manifests, and **Godot 4** `.import` + `AudioStreamRandomizer` tooling.
 
 ## Prerequisites
 
-`chime` links against system `libogg`, `libvorbis`, `libvorbisfile`, `libvorbisenc`, and `libmpg123`:
+`chime` links against system `libogg`, `libvorbis`, `libvorbisfile`, `libvorbisenc`, `libmpg123`, and `libmp3lame`:
 
 ```sh
 # macOS (Homebrew)
-brew install libogg libvorbis mpg123
+brew install libogg libvorbis mpg123 lame
 
 # Debian/Ubuntu
-sudo apt-get install libogg-dev libvorbis-dev libmpg123-dev
+sudo apt-get install libogg-dev libvorbis-dev libmpg123-dev libmp3lame-dev
 ```
 
 To build without `libmpg123` (keeping pure-Crystal MP3 header inspection and `.mp3.import` auditing while disabling MP3 PCM decoding), pass `-Dwithout_mpg123`.
+To build without linking `libmp3lame` (falling back to auto-detected `lame` or `ffmpeg` CLI executables when encoding `.mp3`), pass `-Dwithout_lame`.
 
 ## Build & Test
 
@@ -34,23 +35,46 @@ chime inspect assets/audio --metrics --jobs 8
 # Cook WAV/AIFF/FLAC/MP3 -> high-passed, auto-mono, normalized, loop-crossfaded, deterministic OGG Vorbis
 chime cook raw/engine_loop.flac -o cooked/engine_loop.ogg --format ogg --quality 0.6 --sample-rate 44100 --highpass 40 --auto-mono --target-lufs -16 --ceiling -1.0 --trim-silence --loop-crossfade 100
 
+# Radio voice mastering chain with bandpass, peaking EQ, compressor, or declarative preset
+chime cook raw/comms.wav -o cooked/comms.ogg --highpass 300 --lowpass 3400 --eq 1800:1.2:3.5 --compress -20:4:5:80:3 --target-lufs -16
+chime cook raw/comms.wav -o cooked/comms.ogg --preset radio_clean --target-lufs -16
+
+# Seamless loop mastering with pre-roll wrapping so EQ/compressor/filters/limiter never click at sample 0
+chime cook raw/hum_loop.wav -o cooked/hum_loop.ogg --highpass 40 --lowpass 8000 --compress -18:3:10:80:2 --loop-preroll 200 --target-lufs -18
+
+# Pipe raw PCM from an offline synthesizer into chime cook in one pass
+synth_tool | chime cook - -o cooked/synth.ogg --input-format f32le --input-rate 48000 --input-channels 2 --target-lufs -16
+
+# Extract dry weapon stems with timestamp-guided backward onset snapping and optional pitch shift
+chime slice raw/weapon_take.wav -o stems/shot_01.wav --at 1.45 --window 120 --duration 450 --fade-in 2 --fade-out 15 --pitch-semitones -2
+
+# Cook browser-compatible MP3 (Safari/iOS + Chrome/Firefox) with VBR quality or CBR --bitrate
+chime cook raw/bgm.wav -o cooked/bgm.mp3 --format mp3 --quality 0.7 --target-lufs -16 --ceiling -1.0
+chime cook raw/vo.wav -o cooked/vo.mp3 --format mp3 --mono --bitrate 128 --target-lufs -16 --ceiling -1.0 --trim-silence
+
 # Batch-cook a directory in parallel, or run a standalone chime.yml manifest
 chime cook raw/sfx -o cooked/sfx --format ogg --target-lufs -16 --jobs 8
 chime cook chime.yml
 chime check chime.yml --strict
 
-# Audit audio budgets, silence, fake-stereo, phase correlation, loop seams, LRA & Godot 4 .import sidecars
+# Audit audio budgets (CLI flags or per-glob --config), loop conventions, and Godot 4 .import sidecars
 chime check assets/audio --sample-rate 44100 --max-peak -0.2 --max-true-peak 0.0 --forbid-clipping --forbid-fake-stereo --max-loop-seam -40 --target godot4 --jobs 8
+chime check assets/audio --config budgets.yml --loop-glob "*_loop.*" --loop-glob "ambience/**"
 
-# Enforce or check Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings
-chime godot-imports assets/audio --check
+# Enforce or check Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings (including loop_mode=2/0 on WAV)
+chime godot-imports assets/audio --check --loop-glob "*_loop.*"
 
-# Emit Godot 4 AudioStreamRandomizer .tres resources for variation sets (footstep_01, footstep_02, ...)
-chime godot-randomizer assets/audio/sfx --res-root . --random-pitch 1.1
+# Emit Godot 4 AudioStreamRandomizer .tres resources (directory scan with custom regex/suffix or manifest batch mode)
+chime godot-randomizer assets/audio/sfx --res-root . --random-pitch 1.1 --group-suffix-regex '[_-](\d+)$' --output-suffix _randomizer
+chime godot-randomizer --manifest randomizers.yml --json
 
-# Detect exact PCM or acoustically equivalent duplicates across WAV, AIFF, FLAC, and OGG
+# Detect exact PCM or acoustically equivalent duplicates across WAV, AIFF, FLAC, OGG, and MP3
 chime audit-dups assets/audio --mode acoustic --jobs 8
 ```
+
+## MP3 Encoder Delay & Padding
+
+Encoded MP3 outputs include LAME Xing/Info gapless encoder-delay and encoder-padding metadata so `Chime::Inspector`, `Chime::Checker`, and `libmpg123` preserve exact frame counts, durations, and leading/trailing silence measurements (no false failures when `trim_silence` + `trim_pad_ms` are paired with `max_leading_silence_ms` / `max_trailing_silence_ms`). For third-party MP3 files lacking LAME/Lavc gapless tags, `Chime::Checker` automatically accounts for standard 1-frame MPEG padding when evaluating silence budgets.
 
 ## Manifest (`chime.yml`)
 

@@ -32,12 +32,14 @@ module Chime
       bit_depth : Int32 = 16,
       dither : Bool = false,
       loop_region : LoopRegion? = nil,
+      bitrate : Int32? = nil,
     ) : Nil
       case format
       when .wav?  then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
       when .ogg?  then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
       when .aiff? then AIFF.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
-      when .flac?, .mp3?
+      when .mp3?  then MP3.encode(buffer, io, quality: quality, bitrate: bitrate)
+      when .flac?
         raise ValidationError.new("Format '#{format.label}' is decode-only; cannot encode to #{format.label}")
       else
         raise FormatError.new("Unsupported audio format #{format}")
@@ -51,9 +53,10 @@ module Chime
       bit_depth : Int32 = 16,
       dither : Bool = false,
       loop_region : LoopRegion? = nil,
+      bitrate : Int32? = nil,
     ) : Bytes
       io = IO::Memory.new
-      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
+      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate)
       io.to_slice
     end
 

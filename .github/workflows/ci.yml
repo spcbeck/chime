@@ -15,7 +15,7 @@ jobs:
       - name: Install native audio dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libogg-dev libvorbis-dev libmpg123-dev flac lame
+          sudo apt-get install -y libogg-dev libvorbis-dev libmpg123-dev libmp3lame-dev flac lame
 
       - name: Install Crystal
         uses: crystal-lang/install-crystal@v1
@@ -44,3 +44,6 @@ jobs:
 
       - name: Run specs (-Dwithout_mpg123)
         run: crystal spec -Dwithout_mpg123
+
+      - name: Run specs (-Dwithout_lame)
+        run: crystal spec -Dwithout_lame

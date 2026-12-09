@@ -16,6 +16,7 @@ module Chime
         property? enforce_non_loop_off : Bool
         property? disable_godot_dsp : Bool
         property? sync_wav_loop_markers : Bool
+        property loop_globs : Array(String)?
         property jobs : Int32
 
         def initialize(
@@ -27,6 +28,7 @@ module Chime
           @enforce_non_loop_off : Bool = true,
           @disable_godot_dsp : Bool = true,
           @sync_wav_loop_markers : Bool = true,
+          @loop_globs : Array(String)? = nil,
           @jobs : Int32 = Parallel.default_jobs,
         )
         end
@@ -149,7 +151,7 @@ module Chime
         options : Options,
       ) : Hash(String, String)
         targets = {} of String => String
-        is_loop = Chime.loop_asset?(audio_path, info)
+        is_loop = Chime.loop_asset?(audio_path, info, loop_globs: options.loop_globs)
 
         case info.format
         in Format::OGG, Format::MP3
@@ -164,11 +166,11 @@ module Chime
           end
         in Format::WAV
           if (lr = info.loop_region) && options.sync_wav_loop_markers?
-            targets["edit/loop_mode"] = "1"
+            targets["edit/loop_mode"] = "2"
             targets["edit/loop_begin"] = lr.start_frame.to_s
             targets["edit/loop_end"] = lr.end_frame.to_s
           elsif is_loop
-            targets["edit/loop_mode"] = "1"
+            targets["edit/loop_mode"] = "2"
           elsif options.enforce_non_loop_off?
             targets["edit/loop_mode"] = "0"
           end

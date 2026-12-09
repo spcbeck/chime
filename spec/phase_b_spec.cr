@@ -196,7 +196,7 @@ describe "Chime Phase B (Loop Markers, DSP, Godot Enforcer/Randomizer, Deduplica
       big_imp = File.read("#{big_wav}.import")
       big_imp.should contain("source_file=\"res://sfx/ambience_bed.wav\"")
       big_imp.should contain("compress/mode=2")
-      big_imp.should contain("edit/loop_mode=1")
+      big_imp.should contain("edit/loop_mode=2")
       big_imp.should contain("edit/loop_begin=1000")
       big_imp.should contain("edit/loop_end=290000")
       big_imp.should contain("edit/normalize=false")

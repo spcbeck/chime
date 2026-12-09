@@ -30,6 +30,7 @@ module Chime
       getter min_stereo_correlation : Float64?
       getter max_loop_seam_db : Float64?
       getter max_lra_lu : Float64?
+      getter loop_globs : Array(String)?
       getter? strict : Bool?
 
       def initialize
@@ -39,12 +40,24 @@ module Chime
     module CookFields
       getter format : String?
       getter quality : Float64?
+      getter bitrate : Int32?
       getter bit_depth : Int32?
       getter sample_rate : Int32?
       getter channels : Int32?
       getter? mono : Bool?
       getter? auto_mono : Bool?
+      getter preset : String?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter highpass_hz : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter lowpass_hz : Float64?
+      getter eq : Array(EQBand | String)?
+      getter compress : CompressorConfig | String?
+      getter compress_mode : String?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter loop_preroll_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter pitch_semitones : Float64?
       getter? remove_dc : Bool?
       getter? trim_silence : Bool?
       getter trim_threshold_db : Float64?
@@ -67,6 +80,8 @@ module Chime
       getter randomizer_mode : String?
       getter random_pitch : Float64?
       getter random_volume_offset_db : Float64?
+      getter group_suffix_regex : String?
+      getter output_suffix : String?
       getter budgets : BudgetFields?
 
       def validate_fields!(context : String) : Nil
@@ -78,6 +93,9 @@ module Chime
         end
         if q = quality
           raise ValidationError.new("#{context}: quality must be in [-0.1, 1.0] (got #{q})") if q < -0.1 || q > 1.0
+        end
+        if br = bitrate
+          raise ValidationError.new("#{context}: bitrate must be in [8, 320] kbps (got #{br})") if br < 8 || br > 320
         end
         if bd = bit_depth
           raise ValidationError.new("#{context}: bit_depth must be 16, 24, or 32 (got #{bd})") unless bd.in?(16, 24, 32)
@@ -97,6 +115,29 @@ module Chime
         if hz = highpass_hz
           raise ValidationError.new("#{context}: highpass_hz must be > 0 (got #{hz})") if hz <= 0.0
         end
+        if lhz = lowpass_hz
+          raise ValidationError.new("#{context}: lowpass_hz must be > 0 (got #{lhz})") if lhz <= 0.0
+        end
+        resolved_eq_bands("#{context}: eq")
+        resolved_compressor("#{context}: compress")
+        if cm = compress_mode
+          CompressorDetector.parse(cm)
+        end
+        if pre = loop_preroll_ms
+          raise ValidationError.new("#{context}: loop_preroll_ms must be >= 0 (got #{pre})") if pre < 0.0
+        end
+        if st = pitch_semitones
+          unless st.finite? && st >= -48.0 && st <= 48.0
+            raise ValidationError.new("#{context}: pitch_semitones must be in [-48, 48] (got #{st})")
+          end
+        end
+        if rx = group_suffix_regex
+          begin
+            Regex.new(rx)
+          rescue ex : ArgumentError
+            raise ValidationError.new("#{context}: invalid group_suffix_regex '#{rx}': #{ex.message}")
+          end
+        end
         [
           {"trim_pad_ms", trim_pad_ms},
           {"trim_fade_ms", trim_fade_ms},
@@ -109,6 +150,38 @@ module Chime
             raise ValidationError.new("#{context}: #{field_name} must be >= 0 (got #{num})") if num < 0.0
           end
         end
+      end
+
+      def resolved_eq_bands(context : String = "eq") : Array(EQBand)
+        bands = [] of EQBand
+        if list = eq
+          list.each do |item|
+            band = case item
+                   when EQBand then item
+                   when String then EQBand.parse(item)
+                   else             raise ValidationError.new("#{context}: invalid eq entry")
+                   end
+            band.validate!(context)
+            bands << band
+          end
+        end
+        bands
+      end
+
+      def resolved_compressor(context : String = "compress") : CompressorConfig?
+        det = (cm = compress_mode) ? CompressorDetector.parse(cm) : nil
+        comp = compress
+        return unless comp
+        cfg = case comp
+              when CompressorConfig
+                det ? comp.with_detector(det) : comp
+              when String
+                CompressorConfig.parse(comp, detector: det || CompressorDetector::RMS)
+              else
+                raise ValidationError.new("#{context}: invalid compress entry")
+              end
+        cfg.validate!(context)
+        cfg
       end
     end
 
@@ -154,6 +227,8 @@ module Chime
     getter version : Int32
     getter target : String?
     getter res_root : String?
+    getter loop_globs : Array(String)?
+    getter presets : Hash(String, PresetConfig)?
     getter defaults : Defaults?
     getter sets : Array(SetEntry)
 
@@ -176,9 +251,18 @@ module Chime
       if t = @target
         Target.parse(t)
       end
+      @presets.try do |map|
+        map.each { |k, v| v.validate!("manifest preset '#{k}'") }
+      end
       @defaults.try(&.validate_fields!("manifest defaults"))
       @sets.each do |entry|
         entry.validate_fields!("manifest set '#{entry.name}'")
+        if pname = entry.preset
+          Presets.resolve(pname, custom: @presets)
+        end
+      end
+      if dpname = @defaults.try(&.preset)
+        Presets.resolve(dpname, custom: @presets)
       end
     end
 
@@ -264,35 +348,57 @@ module Chime
 
     private def resolve_cook_options(entry : SetEntry) : CookOptions
       d = @defaults
+      preset_name = entry.preset || d.try(&.preset)
+      p = preset_name ? Presets.resolve(preset_name, custom: @presets) : nil
+
       fmt_str = entry.format || d.try(&.format) || "ogg"
       fmt = Format.parse(fmt_str)
       quality = (entry.quality || d.try(&.quality) || 0.6).to_f32
+      bitrate = entry.bitrate || d.try(&.bitrate)
       bit_depth = entry.bit_depth || d.try(&.bit_depth) || 16
-      sample_rate = entry.sample_rate || d.try(&.sample_rate)
-      is_mono = resolve_bool(entry.mono?, d.try(&.mono?), false)
-      channels = is_mono ? 1 : (entry.channels || d.try(&.channels))
+      sample_rate = entry.sample_rate || d.try(&.sample_rate) || p.try(&.sample_rate)
+      is_mono = resolve_bool(entry.mono?, d.try(&.mono?), p.try(&.mono?) || false)
+      channels = is_mono ? 1 : (entry.channels || d.try(&.channels) || p.try(&.channels))
       no_limiter = resolve_bool(entry.no_limiter?, d.try(&.no_limiter?), false)
-      ceiling_db = no_limiter ? nil : (entry.ceiling_db || d.try(&.ceiling_db) || -1.0)
+      ceiling_db = no_limiter ? nil : (entry.ceiling_db || d.try(&.ceiling_db) || p.try(&.ceiling_db) || -1.0)
+
+      eq_bands = [] of EQBand
+      eq_bands.concat(p.resolved_eq_bands) if p
+      if d_bands = d.try(&.resolved_eq_bands)
+        eq_bands.concat(d_bands)
+      end
+      eq_bands.concat(entry.resolved_eq_bands)
+
+      compressor = entry.resolved_compressor || d.try(&.resolved_compressor) || p.try(&.resolved_compressor)
+      if compressor && (cm = entry.compress_mode || d.try(&.compress_mode))
+        compressor = compressor.with_detector(CompressorDetector.parse(cm))
+      end
 
       CookOptions.new(
         format: fmt,
         quality: quality,
+        bitrate: bitrate,
         bit_depth: bit_depth,
         sample_rate: sample_rate,
         channels: channels,
-        auto_mono: resolve_bool(entry.auto_mono?, d.try(&.auto_mono?), false),
-        highpass_hz: entry.highpass_hz || d.try(&.highpass_hz),
+        auto_mono: resolve_bool(entry.auto_mono?, d.try(&.auto_mono?), p.try(&.auto_mono?) || false),
+        highpass_hz: entry.highpass_hz || d.try(&.highpass_hz) || p.try(&.highpass_hz),
+        lowpass_hz: entry.lowpass_hz || d.try(&.lowpass_hz) || p.try(&.lowpass_hz),
+        eq_bands: eq_bands,
+        compressor: compressor,
+        loop_preroll_ms: entry.loop_preroll_ms || d.try(&.loop_preroll_ms) || p.try(&.loop_preroll_ms),
+        pitch_semitones: entry.pitch_semitones || d.try(&.pitch_semitones) || p.try(&.pitch_semitones),
         remove_dc: resolve_bool(entry.remove_dc?, d.try(&.remove_dc?), true),
-        trim_silence: resolve_bool(entry.trim_silence?, d.try(&.trim_silence?), false),
+        trim_silence: resolve_bool(entry.trim_silence?, d.try(&.trim_silence?), p.try(&.trim_silence?) || false),
         trim_threshold_db: entry.trim_threshold_db || d.try(&.trim_threshold_db) || -60.0,
         trim_pad_ms: entry.trim_pad_ms || d.try(&.trim_pad_ms) || 10.0,
         trim_fade_ms: entry.trim_fade_ms || d.try(&.trim_fade_ms) || 5.0,
-        fade_in_ms: entry.fade_in_ms || d.try(&.fade_in_ms),
-        fade_out_ms: entry.fade_out_ms || d.try(&.fade_out_ms),
+        fade_in_ms: entry.fade_in_ms || d.try(&.fade_in_ms) || p.try(&.fade_in_ms),
+        fade_out_ms: entry.fade_out_ms || d.try(&.fade_out_ms) || p.try(&.fade_out_ms),
         loop_crossfade_ms: entry.loop_crossfade_ms || d.try(&.loop_crossfade_ms),
         auto_loop_crossfade_ms: entry.auto_loop_crossfade_ms || d.try(&.auto_loop_crossfade_ms),
-        target_lufs: entry.target_lufs || d.try(&.target_lufs),
-        target_peak_db: entry.target_peak_db || d.try(&.target_peak_db),
+        target_lufs: entry.target_lufs || d.try(&.target_lufs) || p.try(&.target_lufs),
+        target_peak_db: entry.target_peak_db || d.try(&.target_peak_db) || p.try(&.target_peak_db),
         ceiling_db: ceiling_db,
         true_peak_limit: resolve_bool(entry.true_peak_limit?, d.try(&.true_peak_limit?), true),
         auto_headroom: resolve_bool(entry.auto_headroom?, d.try(&.auto_headroom?), true),
@@ -308,11 +414,15 @@ module Chime
       mode = mode_str ? Godot::RandomizerEmitter::PlaybackMode.parse(mode_str) : Godot::RandomizerEmitter::PlaybackMode::RandomNoRepeats
       pitch = entry.random_pitch || d.try(&.random_pitch) || 1.1
       vol = entry.random_volume_offset_db || d.try(&.random_volume_offset_db) || 0.0
+      rx = entry.group_suffix_regex || d.try(&.group_suffix_regex)
+      suffix = entry.output_suffix || d.try(&.output_suffix) || ""
 
       Godot::RandomizerEmitter::Options.new(
         playback_mode: mode,
         random_pitch: pitch,
-        random_volume_offset_db: vol
+        random_volume_offset_db: vol,
+        group_suffix_regex: rx,
+        output_suffix: suffix
       )
     end
 
@@ -347,6 +457,7 @@ module Chime
         min_stereo_correlation: sb.try(&.min_stereo_correlation) || db.try(&.min_stereo_correlation),
         max_loop_seam_db: sb.try(&.max_loop_seam_db) || db.try(&.max_loop_seam_db),
         max_lra_lu: sb.try(&.max_lra_lu) || db.try(&.max_lra_lu),
+        loop_globs: sb.try(&.loop_globs) || db.try(&.loop_globs) || @loop_globs,
         target: target,
         strict: strict || resolve_bool(sb.try(&.strict?), db.try(&.strict?), false),
         jobs: jobs

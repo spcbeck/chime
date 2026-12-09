@@ -31,8 +31,15 @@ module Chime
 
     def writable? : Bool
       case self
-      in WAV, OGG, AIFF then true
-      in FLAC, MP3      then false
+      in WAV, OGG, AIFF, MP3 then true
+      in FLAC                then false
+      end
+    end
+
+    def lossy? : Bool
+      case self
+      in OGG, MP3        then true
+      in WAV, FLAC, AIFF then false
       end
     end
 

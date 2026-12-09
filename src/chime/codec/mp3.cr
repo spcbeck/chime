@@ -1,9 +1,16 @@
+require "random/secure"
+
 module Chime
   module Codec
-    # Pure-Crystal MP3 frame/Xing/VBRI header inspector and `libmpg123` PCM decoder (opt out with `-Dwithout_mpg123`).
+    # Pure-Crystal MP3 frame/Xing/VBRI/LAME header inspector, `libmpg123` PCM decoder (opt out with `-Dwithout_mpg123`),
+    # and `libmp3lame` encoder (opt out with `-Dwithout_lame`, falling back to `lame`/`ffmpeg` CLI).
     module MP3
       private MPEG1_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
       private MPEG2_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+
+      private MPEG1_VALID_BITRATES = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+      private MPEG2_VALID_BITRATES = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+      private MPEG_SAMPLE_RATES    = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}
 
       private SAMPLE_RATES_V1  = [44100, 48000, 32000]
       private SAMPLE_RATES_V2  = [22050, 24000, 16000]
@@ -17,6 +24,14 @@ module Chime
         {% end %}
       end
 
+      def self.encode_supported? : Bool
+        {% unless flag?(:without_lame) %}
+          true
+        {% else %}
+          !Process.find_executable("lame").nil? || !Process.find_executable("ffmpeg").nil?
+        {% end %}
+      end
+
       private record FrameHeader,
         mpeg1 : Bool,
         channels : Int32,
@@ -25,6 +40,50 @@ module Chime
         samples_per_frame : Int32,
         frame_size : Int32,
         side_info_offset : Int32
+
+      private record XingInfo,
+        frames : UInt32,
+        encoder_delay : Int32,
+        encoder_padding : Int32,
+        has_gapless : Bool
+
+      {% unless flag?(:without_lame) %}
+        @[Link("mp3lame")]
+        lib LibMp3Lame
+          alias Handle = Void*
+          alias ReportCallback = (LibC::Char*, Void*) -> Nil
+
+          VBR_OFF      = 0
+          VBR_MTRH     = 4
+          STEREO       = 0
+          JOINT_STEREO = 1
+          MONO         = 3
+
+          fun lame_init : Handle
+          fun lame_close(gfp : Handle) : Int32
+          fun lame_set_num_samples(gfp : Handle, samples : LibC::ULong) : Int32
+          fun lame_set_in_samplerate(gfp : Handle, sr : Int32) : Int32
+          fun lame_set_out_samplerate(gfp : Handle, sr : Int32) : Int32
+          fun lame_set_num_channels(gfp : Handle, ch : Int32) : Int32
+          fun lame_set_mode(gfp : Handle, mode : Int32) : Int32
+          fun lame_set_quality(gfp : Handle, q : Int32) : Int32
+          fun lame_set_VBR(gfp : Handle, mode : Int32) : Int32
+          fun lame_set_VBR_quality(gfp : Handle, q : Float32) : Int32
+          fun lame_set_brate(gfp : Handle, brate : Int32) : Int32
+          fun lame_set_bWriteVbrTag(gfp : Handle, flag : Int32) : Int32
+          fun lame_set_findReplayGain(gfp : Handle, flag : Int32) : Int32
+          fun lame_set_errorf(gfp : Handle, fn : ReportCallback) : Int32
+          fun lame_set_debugf(gfp : Handle, fn : ReportCallback) : Int32
+          fun lame_set_msgf(gfp : Handle, fn : ReportCallback) : Int32
+          fun lame_init_params(gfp : Handle) : Int32
+          fun lame_encode_buffer_ieee_float(gfp : Handle, pcm_l : Float32*, pcm_r : Float32*, nsamples : Int32, mp3buf : UInt8*, mp3buf_size : Int32) : Int32
+          fun lame_encode_buffer_interleaved_ieee_float(gfp : Handle, pcm : Float32*, nsamples : Int32, mp3buf : UInt8*, mp3buf_size : Int32) : Int32
+          fun lame_encode_flush(gfp : Handle, mp3buf : UInt8*, size : Int32) : Int32
+          fun lame_get_lametag_frame(gfp : Handle, buffer : UInt8*, size : LibC::SizeT) : LibC::SizeT
+        end
+
+        private SILENT_REPORT = ->(_fmt : LibC::Char*, _ap : Void*) { }
+      {% end %}
 
       {% unless flag?(:without_mpg123) %}
         @[Link("mpg123")]
@@ -79,10 +138,16 @@ module Chime
         total_pcm_frames : Int64
         avg_bitrate : Int64
 
-        if xing_frames = parse_xing_or_vbri(bytes, first_pos, first)
-          total_pcm_frames = xing_frames.to_i64 * first.samples_per_frame.to_i64
+        if xing = parse_xing_or_vbri(bytes, first_pos, first)
+          raw_pcm_frames = xing.frames.to_i64 * first.samples_per_frame.to_i64
+          total_pcm_frames = if xing.has_gapless
+                               Math.max(0_i64, raw_pcm_frames - xing.encoder_delay.to_i64 - xing.encoder_padding.to_i64)
+                             else
+                               raw_pcm_frames
+                             end
           dur = first.sample_rate > 0 ? (total_pcm_frames.to_f64 / first.sample_rate.to_f64) : 0.0
-          payload_bytes = Math.max(0_i64, bytes.size.to_i64 - first_pos.to_i64)
+          payload_offset = xing.has_gapless && bytes.size > first_pos + first.frame_size ? (first_pos + first.frame_size) : first_pos
+          payload_bytes = Math.max(0_i64, bytes.size.to_i64 - payload_offset.to_i64)
           avg_bitrate = dur > 0.0 ? ((payload_bytes.to_f64 * 8.0) / dur).round.to_i64 : first.bitrate_bps
         else
           frame_count = 0_i64
@@ -118,6 +183,224 @@ module Chime
           bitrate_bps: avg_bitrate
         )
       end
+
+      # Returns extra decoder silence padding (in ms) for MP3 files that lack LAME/Lavc gapless
+      # encoder-delay/padding metadata; returns `0.0` when gapless metadata is present.
+      def self.uncompensated_padding_ms(bytes : Bytes) : Float64
+        pos = Format.id3v2_payload_offset(bytes)
+        first_pos, first = find_first_frame(bytes, pos)
+        if xing = parse_xing_or_vbri(bytes, first_pos, first)
+          return 0.0 if xing.has_gapless
+        end
+        return 0.0 if first.sample_rate <= 0
+        (first.samples_per_frame.to_f64 / first.sample_rate.to_f64) * 1000.0
+      rescue FormatError
+        0.0
+      end
+
+      def self.encode(
+        buffer : AudioBuffer,
+        io : IO,
+        quality : Float32 = 0.6_f32,
+        bitrate : Int32? = nil,
+      ) : Nil
+        if quality < -0.1_f32 || quality > 1.0_f32
+          raise ValidationError.new("MP3 quality must be in [-0.1, 1.0] (got #{quality})")
+        end
+        if br = bitrate
+          if br < 8 || br > 320
+            raise ValidationError.new("MP3 bitrate must be in [8, 320] kbps (got #{br})")
+          end
+        end
+        unless buffer.channels.in?(1, 2)
+          raise ValidationError.new("MP3 encoding supports 1 or 2 channels (got #{buffer.channels})")
+        end
+        if buffer.sample_rate <= 0
+          raise ValidationError.new("MP3 sample_rate must be > 0 (got #{buffer.sample_rate})")
+        end
+
+        {% unless flag?(:without_lame) %}
+          encode_with_libmp3lame(buffer, io, quality, bitrate)
+        {% else %}
+          encode_with_cli(buffer, io, quality, bitrate)
+        {% end %}
+      end
+
+      private def self.quality_to_vbr(quality : Float32) : Float32
+        ((1.0_f32 - quality.clamp(0.0_f32, 1.0_f32)) * 9.0_f32).clamp(0.0_f32, 9.0_f32)
+      end
+
+      private def self.nearest_mpeg_bitrate(kbps : Int32, sample_rate : Int32) : Int32
+        table = sample_rate >= 32000 ? MPEG1_VALID_BITRATES : MPEG2_VALID_BITRATES
+        table.min_by { |cand| (cand - kbps).abs }
+      end
+
+      {% unless flag?(:without_lame) %}
+        private def self.encode_with_libmp3lame(
+          buffer : AudioBuffer,
+          io : IO,
+          quality : Float32,
+          bitrate : Int32?,
+        ) : Nil
+          gfp = LibMp3Lame.lame_init
+          raise CodecError.new("lame_init failed") if gfp.null?
+
+          begin
+            LibMp3Lame.lame_set_errorf(gfp, SILENT_REPORT)
+            LibMp3Lame.lame_set_debugf(gfp, SILENT_REPORT)
+            LibMp3Lame.lame_set_msgf(gfp, SILENT_REPORT)
+
+            LibMp3Lame.lame_set_num_samples(gfp, LibC::ULong.new(buffer.frames))
+            LibMp3Lame.lame_set_in_samplerate(gfp, buffer.sample_rate)
+            out_sr = MPEG_SAMPLE_RATES.includes?(buffer.sample_rate) ? buffer.sample_rate : 0
+            LibMp3Lame.lame_set_out_samplerate(gfp, out_sr)
+            LibMp3Lame.lame_set_num_channels(gfp, buffer.channels)
+            LibMp3Lame.lame_set_mode(gfp, buffer.channels == 1 ? LibMp3Lame::MONO : LibMp3Lame::JOINT_STEREO)
+            LibMp3Lame.lame_set_quality(gfp, 2)
+            LibMp3Lame.lame_set_bWriteVbrTag(gfp, 1)
+            LibMp3Lame.lame_set_findReplayGain(gfp, 0)
+
+            if br = bitrate
+              LibMp3Lame.lame_set_VBR(gfp, LibMp3Lame::VBR_OFF)
+              LibMp3Lame.lame_set_brate(gfp, nearest_mpeg_bitrate(br, buffer.sample_rate))
+            else
+              LibMp3Lame.lame_set_VBR(gfp, LibMp3Lame::VBR_MTRH)
+              LibMp3Lame.lame_set_VBR_quality(gfp, quality_to_vbr(quality))
+            end
+
+            rc = LibMp3Lame.lame_init_params(gfp)
+            raise CodecError.new("lame_init_params failed (err=#{rc}) for #{buffer.channels}ch @ #{buffer.sample_rate}Hz") if rc < 0
+
+            mem = IO::Memory.new
+            chunk = 4096
+            mp3buf = Bytes.new((1.25 * chunk + 7200).to_i32)
+            samples_ptr = buffer.samples.to_unsafe
+            total_frames = buffer.frames
+            offset = 0
+
+            while offset < total_frames
+              todo = Math.min(chunk, total_frames - offset)
+              encoded = if buffer.channels == 1
+                          LibMp3Lame.lame_encode_buffer_ieee_float(
+                            gfp,
+                            samples_ptr + offset,
+                            Pointer(Float32).null,
+                            todo,
+                            mp3buf.to_unsafe,
+                            mp3buf.size
+                          )
+                        else
+                          LibMp3Lame.lame_encode_buffer_interleaved_ieee_float(
+                            gfp,
+                            samples_ptr + (offset * 2),
+                            todo,
+                            mp3buf.to_unsafe,
+                            mp3buf.size
+                          )
+                        end
+              raise CodecError.new("lame_encode_buffer failed (err=#{encoded})") if encoded < 0
+              mem.write(mp3buf[0, encoded]) if encoded > 0
+              offset += todo
+            end
+
+            flushed = LibMp3Lame.lame_encode_flush(gfp, mp3buf.to_unsafe, mp3buf.size)
+            raise CodecError.new("lame_encode_flush failed (err=#{flushed})") if flushed < 0
+            mem.write(mp3buf[0, flushed]) if flushed > 0
+
+            raw = mem.to_slice
+            tag_size = LibMp3Lame.lame_get_lametag_frame(gfp, Pointer(UInt8).null, LibC::SizeT.new(0)).to_i32
+            if tag_size > 0 && raw.size >= 4
+              tag = Bytes.new(tag_size)
+              written = LibMp3Lame.lame_get_lametag_frame(gfp, tag.to_unsafe, LibC::SizeT.new(tag_size)).to_i32
+              if written > 0 && written <= tag_size
+                if first_hdr = parse_frame_header(raw, 0)
+                  if first_hdr.frame_size == written
+                    tag[0, written].copy_to(raw[0, written])
+                    io.write(raw)
+                    return
+                  elsif first_hdr.frame_size <= raw.size
+                    io.write(tag[0, written])
+                    io.write(raw[first_hdr.frame_size..])
+                    return
+                  end
+                end
+              end
+            end
+
+            io.write(raw)
+          ensure
+            LibMp3Lame.lame_close(gfp)
+          end
+        end
+      {% else %}
+        private def self.encode_with_cli(
+          buffer : AudioBuffer,
+          io : IO,
+          quality : Float32,
+          bitrate : Int32?,
+        ) : Nil
+          lame_bin = Process.find_executable("lame")
+          ffmpeg_bin = lame_bin ? nil : Process.find_executable("ffmpeg")
+          unless lame_bin || ffmpeg_bin
+            raise CodecError.new("MP3 encoding unavailable: built with -Dwithout_lame and neither 'lame' nor 'ffmpeg' was found on PATH")
+          end
+
+          token = Random::Secure.hex(8)
+          tmp_wav = File.join(Dir.tempdir, "chime-mp3-#{token}.wav")
+          tmp_mp3 = File.join(Dir.tempdir, "chime-mp3-#{token}.mp3")
+
+          begin
+            File.open(tmp_wav, "wb") do |wav_io|
+              WAV.encode(buffer, wav_io, bit_depth: 32)
+            end
+
+            args = [] of String
+            bin = if lbin = lame_bin
+                    args << "--silent"
+                    args << "-q" << "2"
+                    if br = bitrate
+                      args << "-b" << nearest_mpeg_bitrate(br, buffer.sample_rate).to_s
+                    else
+                      args << "-V" << quality_to_vbr(quality).round(1).to_s
+                    end
+                    if MPEG_SAMPLE_RATES.includes?(buffer.sample_rate)
+                      args << "--resample" << (buffer.sample_rate.to_f64 / 1000.0).to_s
+                    end
+                    args << "-m" << (buffer.channels == 1 ? "m" : "j")
+                    args << tmp_wav << tmp_mp3
+                    lbin
+                  else
+                    fbin = ffmpeg_bin
+                    raise CodecError.new("MP3 encoder binary missing") unless fbin
+                    args << "-y" << "-v" << "error" << "-i" << tmp_wav
+                    args << "-c:a" << "libmp3lame" << "-write_xing" << "1" << "-id3v2_version" << "0"
+                    if br = bitrate
+                      args << "-b:a" << "#{nearest_mpeg_bitrate(br, buffer.sample_rate)}k"
+                    else
+                      args << "-q:a" << quality_to_vbr(quality).round(1).to_s
+                    end
+                    if MPEG_SAMPLE_RATES.includes?(buffer.sample_rate)
+                      args << "-ar" << buffer.sample_rate.to_s
+                    end
+                    args << "-ac" << buffer.channels.to_s
+                    args << tmp_mp3
+                    fbin
+                  end
+
+            err_io = IO::Memory.new
+            status = Process.run(bin, args, error: err_io)
+            unless status.success?
+              msg = err_io.to_s.strip
+              raise CodecError.new("MP3 encoder '#{File.basename(bin)}' failed (exit=#{status.exit_code})#{msg.empty? ? "" : ": #{msg}"}")
+            end
+
+            File.open(tmp_mp3, "rb") { |mp3_io| IO.copy(mp3_io, io) }
+          ensure
+            File.delete(tmp_wav) if File.file?(tmp_wav)
+            File.delete(tmp_mp3) if File.file?(tmp_mp3)
+          end
+        end
+      {% end %}
 
       def self.decode(bytes : Bytes) : AudioBuffer
         {% unless flag?(:without_mpg123) %}
@@ -249,21 +532,41 @@ module Chime
         FrameHeader.new(mpeg1, channels, sample_rate, bitrate_bps, samples_per_frame, frame_size, side_info_offset)
       end
 
-      private def self.parse_xing_or_vbri(bytes : Bytes, frame_pos : Int32, hdr : FrameHeader) : UInt32?
+      private def self.parse_xing_or_vbri(bytes : Bytes, frame_pos : Int32, hdr : FrameHeader) : XingInfo?
         xing_pos = frame_pos + hdr.side_info_offset
         if xing_pos + 12 <= bytes.size
           tag = String.new(bytes[xing_pos, 4])
           if tag == "Xing" || tag == "Info"
             flags = IO::ByteFormat::BigEndian.decode(UInt32, bytes[xing_pos + 4, 4])
             if (flags & 0x01_u32) != 0_u32
-              return IO::ByteFormat::BigEndian.decode(UInt32, bytes[xing_pos + 8, 4])
+              frames = IO::ByteFormat::BigEndian.decode(UInt32, bytes[xing_pos + 8, 4])
+              cursor = xing_pos + 12
+              cursor += 4 if (flags & 0x02_u32) != 0_u32
+              cursor += 100 if (flags & 0x04_u32) != 0_u32
+              cursor += 4 if (flags & 0x08_u32) != 0_u32
+
+              frame_end = Math.min(bytes.size, frame_pos + hdr.frame_size)
+              if cursor + 24 <= frame_end
+                magic = bytes[cursor, 4]
+                if magic == "LAME".to_slice || magic == "Lavc".to_slice || magic == "Lavf".to_slice
+                  b0 = bytes[cursor + 21].to_i32
+                  b1 = bytes[cursor + 22].to_i32
+                  b2 = bytes[cursor + 23].to_i32
+                  delay = (b0 << 4) | (b1 >> 4)
+                  pad = ((b1 & 0x0F) << 8) | b2
+                  return XingInfo.new(frames, delay, pad, true)
+                end
+              end
+
+              return XingInfo.new(frames, 0, 0, false)
             end
           end
         end
 
         vbri_pos = frame_pos + 36
         if vbri_pos + 18 <= bytes.size && bytes[vbri_pos, 4] == "VBRI".to_slice
-          return IO::ByteFormat::BigEndian.decode(UInt32, bytes[vbri_pos + 14, 4])
+          frames = IO::ByteFormat::BigEndian.decode(UInt32, bytes[vbri_pos + 14, 4])
+          return XingInfo.new(frames, 0, 0, false)
         end
 
         nil

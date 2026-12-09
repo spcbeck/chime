@@ -4,6 +4,13 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-09
+
+### Added
+* **MP3 encoding (`Codec::MP3` / `--bitrate`):** Added MP3 encoding via `libmp3lame` (optional opt-out via `-Dwithout_mp3lame`), configurable `--bitrate`, MP3 encoder-delay padding awareness in `Checker`, and `spec/mp3_encode_spec.cr`.
+* **Mastering DSP presets & transforms:** Added `Presets` (`radio_clean`, `radio_gritty`, `sfx_punch`, custom YAML presets), `Transforms::Filter.lowpass` & `peaking_eq` (`--lowpass`, `--eq`), `Transforms::Compressor` (`--compress`, `--compress-mode rms|peak`), `Transforms::Pitch` (`--pitch`), `Transforms::Slice`, and `Transforms::Loop.with_preroll` (`--loop-preroll-ms`).
+* **Glob-based budgets & Godot 4 randomizer upgrades:** Added `BudgetConfig` glob-rule resolution, `loop_globs` support across `Checker` and `Godot::ImportEnforcer`, and `group_suffix_regex` / explicit weights in `Godot::RandomizerEmitter`.
+
 ## [0.4.0] - 2026-12-09
 
 ### Added

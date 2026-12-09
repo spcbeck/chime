@@ -42,13 +42,18 @@ module Chime
         ParsedImport.new(sections)
       end
 
-      def self.audit(audio_path : String, info : AudioInfo) : Array(AuditIssue)
+      def self.audit(
+        audio_path : String,
+        info : AudioInfo,
+        loop_globs : Array(String)? = nil,
+        base_dir : String? = nil,
+      ) : Array(AuditIssue)
         issues = [] of AuditIssue
         import_path = "#{audio_path}.import"
         return issues unless File.file?(import_path)
 
         parsed = parse(File.read(import_path))
-        is_loop = Chime.loop_asset?(audio_path, info)
+        is_loop = Chime.loop_asset?(audio_path, info, loop_globs: loop_globs, base_dir: base_dir)
         ext = File.extname(audio_path).downcase
 
         case ext
@@ -67,19 +72,19 @@ module Chime
           end
 
           loop_mode = parsed.param("edit/loop_mode")
-          if is_loop && loop_mode == "0"
+          if is_loop && (loop_mode.nil? || loop_mode == "0" || loop_mode == "1")
             issues << AuditIssue.new(
               path: import_path,
               rule: "godot4.loop_disabled",
               severity: Severity::Warning,
-              message: "Looping WAV has edit/loop_mode=0 in .import"
+              message: "Looping WAV has edit/loop_mode=#{loop_mode || "unset"} in .import (expected 2)"
             )
-          elsif !is_loop && loop_mode && loop_mode.in?("1", "2", "3")
+          elsif !is_loop && loop_mode && loop_mode.in?("2", "3", "4")
             issues << AuditIssue.new(
               path: import_path,
               rule: "godot4.non_loop_enabled",
               severity: Severity::Warning,
-              message: "Non-looping WAV has edit/loop_mode=#{loop_mode} in .import"
+              message: "Non-looping WAV has edit/loop_mode=#{loop_mode} in .import (expected 0)"
             )
           end
 
@@ -137,19 +142,20 @@ module Chime
           end
         end
 
-        if is_loop && parsed.param("loop") == "false"
+        loop_param = parsed.param("loop")
+        if is_loop && loop_param != "true"
           issues << AuditIssue.new(
             path: import_path,
             rule: "godot4.loop_disabled",
             severity: Severity::Warning,
-            message: "Looping #{label} has loop=false in .import"
+            message: "Looping #{label} has loop=#{loop_param || "unset"} in .import (expected true)"
           )
-        elsif !is_loop && parsed.param("loop") == "true"
+        elsif !is_loop && loop_param == "true"
           issues << AuditIssue.new(
             path: import_path,
             rule: "godot4.non_loop_enabled",
             severity: Severity::Warning,
-            message: "Non-looping #{label} has loop=true in .import"
+            message: "Non-looping #{label} has loop=true in .import (expected false)"
           )
         end
       end

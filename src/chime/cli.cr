@@ -4,7 +4,7 @@ require "../chime"
 
 module Chime
   module CLI
-    def self.run(args : Array(String), stdout : IO = STDOUT, stderr : IO = STDERR) : Int32
+    def self.run(args : Array(String), stdout : IO = STDOUT, stderr : IO = STDERR, stdin : IO = STDIN) : Int32
       if args.empty? || args[0].in?("-h", "--help")
         print_help(stdout)
         return 0
@@ -20,7 +20,8 @@ module Chime
 
       case cmd
       when "inspect"          then handle_inspect(rest, stdout)
-      when "cook"             then handle_cook(rest, stdout)
+      when "cook"             then handle_cook(rest, stdout, stdin)
+      when "slice"            then handle_slice(rest, stdout)
       when "check"            then handle_check(rest, stdout)
       when "godot-imports"    then handle_godot_imports(rest, stdout)
       when "godot-randomizer" then handle_godot_randomizer(rest, stdout)
@@ -40,10 +41,11 @@ module Chime
 
         Commands:
           inspect           Inspect container metadata and optional PCM signal metrics
-          cook              Process and encode WAV/OGG/AIFF audio with DSP normalization and loop crossfade
-          check             Validate audio budgets and Godot 4 .import sidecars
+          cook              Process and encode WAV/OGG/AIFF/MP3 audio with mastering DSP, presets, loop pre-roll, and stdin raw PCM
+          slice             Extract onset-snapped audio stems with fades and optional pitch shifting
+          check             Validate audio budgets (CLI or per-glob --config) and Godot 4 .import sidecars
           godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings
-          godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files for variation sets
+          godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files (directory scan or manifest batch mode)
           audit-dups        Detect exact PCM and acoustically equivalent duplicate audio files
         HELP
     end
@@ -84,43 +86,64 @@ module Chime
       0
     end
 
-    private def self.handle_cook(args : Array(String), stdout : IO) : Int32
+    private def self.handle_cook(args : Array(String), stdout : IO, stdin : IO = STDIN) : Int32
       out_path : String? = nil
       opts_cfg = CookOptions.new
+      cli_set = Set(Symbol).new
+      cli_eq_bands = [] of EQBand
+      compress_spec : String? = nil
+      compress_mode : CompressorDetector? = nil
+      preset_name : String? = nil
+      config_path : String? = nil
+      input_format : Codec::PCM::RawFormat? = nil
+      input_rate : Int32? = nil
+      input_channels : Int32? = nil
       json_output = false
       help_requested = false
       jobs = Parallel.default_jobs
       inputs = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime cook <input_or_manifest> [-o <output>] [options]"
+        opts.banner = "Usage: chime cook <input_or_manifest_or_-> [-o <output>] [options]"
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
-        opts.on("--format FMT", "Output format: ogg, wav, or aiff") { |v| opts_cfg.format = Format.parse(v) }
-        opts.on("--quality Q", "Vorbis quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
+        opts.on("--format FMT", "Output format: ogg, wav, aiff, or mp3") { |v| opts_cfg.format = Format.parse(v) }
+        opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0] (Vorbis quality or MP3 VBR)") { |v| opts_cfg.quality = v.to_f32 }
+        opts.on("--bitrate KBPS", "MP3 CBR bitrate in kbps (8..320; overrides VBR quality)") { |v| opts_cfg.bitrate = v.to_i32 }
         opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
-        opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
-        opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32 }
-        opts.on("--mono", "Downmix to mono") { opts_cfg.channels = 1 }
-        opts.on("--auto-mono", "Collapse fake-stereo (dual-mono) inputs to mono") { opts_cfg.auto_mono = true }
-        opts.on("--highpass HZ", "Apply 2nd-order Butterworth high-pass filter") { |v| opts_cfg.highpass_hz = v.to_f64 }
+        opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32; cli_set << :sample_rate }
+        opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32; cli_set << :channels }
+        opts.on("--mono", "Downmix to mono") { opts_cfg.channels = 1; cli_set << :channels }
+        opts.on("--auto-mono", "Collapse fake-stereo (dual-mono) inputs to mono") { opts_cfg.auto_mono = true; cli_set << :auto_mono }
+        opts.on("--highpass HZ", "Apply 2nd-order Butterworth high-pass filter") { |v| opts_cfg.highpass_hz = v.to_f64; cli_set << :highpass_hz }
+        opts.on("--lowpass HZ", "Apply 2nd-order Butterworth low-pass filter") { |v| opts_cfg.lowpass_hz = v.to_f64; cli_set << :lowpass_hz }
+        opts.on("--eq FREQ:Q:GAIN_DB", "Apply peaking EQ band (repeatable)") { |v| cli_eq_bands << EQBand.parse(v) }
+        opts.on("--compress SPEC", "Apply feed-forward compressor (THRESHOLD_DB:RATIO:ATTACK_MS:RELEASE_MS[:MAKEUP_DB])") { |v| compress_spec = v }
+        opts.on("--compress-mode MODE", "Compressor detector mode: rms or peak (default: rms)") { |v| compress_mode = CompressorDetector.parse(v) }
+        opts.on("--preset NAME", "Apply mastering DSP preset (#{Presets.builtin_names.join(", ")}, or custom from --config)") { |v| preset_name = v }
+        opts.on("--config PATH", "YAML/JSON config defining custom mastering presets") { |v| config_path = v }
+        opts.on("--loop-preroll MS", "Wrap N ms of tail audio before sample 0 during stateful EQ/compressor/filters/limiting") { |v| opts_cfg.loop_preroll_ms = v.to_f64; cli_set << :loop_preroll_ms }
+        opts.on("--pitch-semitones ST", "Pitch shift in semitones [-48..48]") { |v| opts_cfg.pitch_semitones = v.to_f64; cli_set << :pitch_semitones }
         opts.on("--no-dc-removal", "Disable DC offset removal") { opts_cfg.remove_dc = false }
-        opts.on("--fade-in MS", "Raised-cosine fade-in duration in ms") { |v| opts_cfg.fade_in_ms = v.to_f64 }
-        opts.on("--fade-out MS", "Raised-cosine fade-out duration in ms") { |v| opts_cfg.fade_out_ms = v.to_f64 }
-        opts.on("--target-lufs DB", "Normalize loudness in LUFS") { |v| opts_cfg.target_lufs = v.to_f64 }
-        opts.on("--target-peak DB", "Normalize sample peak in dBFS") { |v| opts_cfg.target_peak_db = v.to_f64 }
-        opts.on("--ceiling DB", "Limiter ceiling in dBFS") { |v| opts_cfg.ceiling_db = v.to_f64 }
-        opts.on("--no-limiter", "Disable ceiling peak limiter") { opts_cfg.ceiling_db = nil }
+        opts.on("--fade-in MS", "Raised-cosine fade-in duration in ms") { |v| opts_cfg.fade_in_ms = v.to_f64; cli_set << :fade_in_ms }
+        opts.on("--fade-out MS", "Raised-cosine fade-out duration in ms") { |v| opts_cfg.fade_out_ms = v.to_f64; cli_set << :fade_out_ms }
+        opts.on("--target-lufs DB", "Normalize loudness in LUFS") { |v| opts_cfg.target_lufs = v.to_f64; cli_set << :target_lufs }
+        opts.on("--target-peak DB", "Normalize sample peak in dBFS") { |v| opts_cfg.target_peak_db = v.to_f64; cli_set << :target_peak_db }
+        opts.on("--ceiling DB", "Limiter ceiling in dBFS") { |v| opts_cfg.ceiling_db = v.to_f64; cli_set << :ceiling_db }
+        opts.on("--no-limiter", "Disable ceiling peak limiter") { opts_cfg.ceiling_db = nil; cli_set << :ceiling_db }
         opts.on("--no-true-peak-limit", "Limit sample peaks only instead of 4x true peaks") { opts_cfg.true_peak_limit = false }
-        opts.on("--no-auto-headroom", "Disable automatic OGG post-encode headroom backoff") { opts_cfg.auto_headroom = false }
+        opts.on("--no-auto-headroom", "Disable automatic lossy (OGG/MP3) post-encode headroom backoff") { opts_cfg.auto_headroom = false }
         opts.on("--dither", "Apply deterministic TPDF dither when encoding 16/24-bit WAV or AIFF") { opts_cfg.dither = true }
         opts.on("--no-preserve-loops", "Do not copy WAV/OGG loop markers to output") { opts_cfg.preserve_loop_markers = false }
         opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }
-        opts.on("--trim-silence", "Trim leading/trailing silence") { opts_cfg.trim_silence = true }
+        opts.on("--trim-silence", "Trim leading/trailing silence") { opts_cfg.trim_silence = true; cli_set << :trim_silence }
         opts.on("--trim-threshold DB", "Silence trim threshold in dBFS") { |v| opts_cfg.trim_threshold_db = v.to_f64 }
         opts.on("--trim-pad MS", "Silence trim padding in ms") { |v| opts_cfg.trim_pad_ms = v.to_f64 }
         opts.on("--trim-fade MS", "Silence trim edge fade in ms") { |v| opts_cfg.trim_fade_ms = v.to_f64 }
         opts.on("--loop-crossfade MS", "Equal-power loop crossfade in ms") { |v| opts_cfg.loop_crossfade_ms = v.to_f64 }
         opts.on("--auto-loop-crossfade MS", "Auto crossfade for *_loop files in ms") { |v| opts_cfg.auto_loop_crossfade_ms = v.to_f64 }
+        opts.on("--input-format FMT", "Raw PCM input format when reading stdin ('-') or headerless file: f32le or s16le") { |v| input_format = Codec::PCM::RawFormat.parse(v) }
+        opts.on("--input-rate HZ", "Raw PCM input sample rate in Hz") { |v| input_rate = v.to_i32 }
+        opts.on("--input-channels N", "Raw PCM input channel count") { |v| input_channels = v.to_i32 }
         opts.on("--jobs N", "Parallel worker jobs for directory cook (default: #{Parallel.default_jobs})") { |v| jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
@@ -128,10 +151,10 @@ module Chime
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("chime cook requires exactly one input file, directory, or manifest") unless inputs.size == 1
+      raise ValidationError.new("chime cook requires exactly one input file, directory, manifest, or '-'") unless inputs.size == 1
 
       input = inputs[0]
-      if out_path.nil? && File.file?(input) && File.extname(input).downcase.in?(".yml", ".yaml")
+      if out_path.nil? && input != "-" && File.file?(input) && File.extname(input).downcase.in?(".yml", ".yaml")
         report = Manifest.load(input).cook(input, jobs: jobs)
         if json_output
           stdout.puts report.to_pretty_json
@@ -144,7 +167,77 @@ module Chime
       dest = out_path
       raise ValidationError.new("chime cook requires -o / --output") unless dest
 
-      if Dir.exists?(input)
+      custom_presets = (cfg_path = config_path) ? Presets.load_file(cfg_path) : nil
+      if pname = preset_name
+        p = Presets.resolve(pname, custom: custom_presets)
+        opts_cfg.highpass_hz = p.highpass_hz unless cli_set.includes?(:highpass_hz)
+        opts_cfg.lowpass_hz = p.lowpass_hz unless cli_set.includes?(:lowpass_hz)
+        opts_cfg.eq_bands = p.resolved_eq_bands
+        opts_cfg.compressor = p.resolved_compressor
+        opts_cfg.loop_preroll_ms = p.loop_preroll_ms unless cli_set.includes?(:loop_preroll_ms)
+        opts_cfg.pitch_semitones = p.pitch_semitones unless cli_set.includes?(:pitch_semitones)
+        opts_cfg.target_lufs = p.target_lufs unless cli_set.includes?(:target_lufs)
+        opts_cfg.target_peak_db = p.target_peak_db unless cli_set.includes?(:target_peak_db)
+        opts_cfg.ceiling_db = p.ceiling_db if !p.ceiling_db.nil? && !cli_set.includes?(:ceiling_db)
+        opts_cfg.sample_rate = p.sample_rate unless cli_set.includes?(:sample_rate)
+        unless cli_set.includes?(:channels)
+          if p.mono? == true
+            opts_cfg.channels = 1
+          elsif !p.channels.nil?
+            opts_cfg.channels = p.channels
+          end
+        end
+        unless (am = p.auto_mono?).nil? || cli_set.includes?(:auto_mono)
+          opts_cfg.auto_mono = am
+        end
+        unless (ts = p.trim_silence?).nil? || cli_set.includes?(:trim_silence)
+          opts_cfg.trim_silence = ts
+        end
+        opts_cfg.fade_in_ms = p.fade_in_ms unless cli_set.includes?(:fade_in_ms)
+        opts_cfg.fade_out_ms = p.fade_out_ms unless cli_set.includes?(:fade_out_ms)
+      end
+
+      opts_cfg.eq_bands = opts_cfg.eq_bands + cli_eq_bands unless cli_eq_bands.empty?
+      det_mode = compress_mode
+      if spec = compress_spec
+        opts_cfg.compressor = CompressorConfig.parse(spec, detector: det_mode || CompressorDetector::RMS)
+      elsif cm = det_mode
+        if existing_comp = opts_cfg.compressor
+          opts_cfg.compressor = existing_comp.with_detector(cm)
+        end
+      end
+
+      if raw_fmt = input_format
+        in_sr = input_rate
+        in_ch = input_channels
+        raise ValidationError.new("--input-format requires --input-rate HZ") unless in_sr
+        raise ValidationError.new("--input-format requires --input-channels N") unless in_ch
+        raise ValidationError.new("--input-format cannot be used with directory input '#{input}'") if input != "-" && Dir.exists?(input)
+        raw_bytes = input == "-" ? stdin.getb_to_end : Chime.read_bytes(input)
+        buf = Codec::PCM.decode_raw(raw_bytes, raw_fmt, in_sr, in_ch)
+        result = Cooker.cook_buffer_to_file(
+          buf,
+          dest,
+          opts_cfg,
+          input_label: input == "-" ? "<stdin>" : input,
+          is_loop: Chime.loop_asset?(dest)
+        )
+        print_cook_result(stdout, result, json_output)
+      elsif input == "-"
+        bytes = stdin.getb_to_end
+        src_info = Codec.inspect(bytes, filename: "<stdin>")
+        buf = Codec.decode(bytes, format: src_info.format, filename: "<stdin>")
+        result = Cooker.cook_buffer_to_file(
+          buf,
+          dest,
+          opts_cfg,
+          input_label: "<stdin>",
+          src_loop_region: src_info.loop_region,
+          src_frames: buf.frames.to_i64,
+          is_loop: Chime.loop_asset?(dest, src_info)
+        )
+        print_cook_result(stdout, result, json_output)
+      elsif Dir.exists?(input)
         results = Cooker.cook_directory(input, dest, opts_cfg, jobs: jobs)
         if json_output
           stdout.puts results.to_pretty_json
@@ -155,45 +248,171 @@ module Chime
         end
       else
         result = Cooker.cook_file(input, dest, opts_cfg)
-        if json_output
-          stdout.puts result.to_pretty_json
-        else
-          stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.info.sample_rate}Hz #{result.info.channels}ch, #{result.metrics.integrated_lufs.round(2)} LUFS, peak #{result.metrics.peak_dbfs.round(2)} dBFS, tp #{result.metrics.true_peak_dbtp.round(2)} dBTP)"
-        end
+        print_cook_result(stdout, result, json_output)
+      end
+      0
+    end
+
+    private def self.print_cook_result(stdout : IO, result : CookResult, json_output : Bool) : Nil
+      if json_output
+        stdout.puts result.to_pretty_json
+      else
+        stdout.puts "Cooked #{result.input_path} -> #{result.output_path} (#{result.info.sample_rate}Hz #{result.info.channels}ch, #{result.metrics.integrated_lufs.round(2)} LUFS, peak #{result.metrics.peak_dbfs.round(2)} dBFS, tp #{result.metrics.true_peak_dbtp.round(2)} dBTP)"
+      end
+    end
+
+    private struct SliceOutput
+      include JSON::Serializable
+
+      getter input_path : String
+      getter output_path : String
+      getter onset_sec : Float64
+      getter peak_sec : Float64
+      getter duration_sec : Float64
+      getter info : AudioInfo
+      getter metrics : SignalMetrics
+      getter warnings : Array(String)
+
+      def initialize(
+        @input_path : String,
+        @output_path : String,
+        @onset_sec : Float64,
+        @peak_sec : Float64,
+        @duration_sec : Float64,
+        @info : AudioInfo,
+        @metrics : SignalMetrics,
+        @warnings : Array(String),
+      )
+      end
+    end
+
+    private def self.handle_slice(args : Array(String), stdout : IO) : Int32
+      out_path : String? = nil
+      at_sec = 0.0
+      window_ms = 0.0
+      onset_thresh_db = -30.0
+      duration_ms : Float64? = nil
+      fade_in_ms = 0.0
+      fade_out_ms = 0.0
+      pitch_st : Float64? = nil
+      explicit_format : Format? = nil
+      opts_cfg = CookOptions.new(remove_dc: false, ceiling_db: nil)
+      ceiling_set = false
+      no_limiter = false
+      json_output = false
+      help_requested = false
+      inputs = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime slice <input> -o <output> [options]"
+        opts.on("-o PATH", "--output PATH", "Output sliced audio file path") { |v| out_path = v }
+        opts.on("--at SEC", "Approximate hit timestamp in seconds (default: 0.0)") { |v| at_sec = v.to_f64 }
+        opts.on("--window MS", "Search window around --at in ms for local peak & backward onset snap (default: 0)") { |v| window_ms = v.to_f64 }
+        opts.on("--onset-threshold DB", "Onset threshold relative to local peak in dB (default: -30)") { |v| onset_thresh_db = v.to_f64 }
+        opts.on("--duration MS", "Maximum extracted stem duration in ms") { |v| duration_ms = v.to_f64 }
+        opts.on("--fade-in MS", "Raised-cosine fade-in duration in ms (default: 0)") { |v| fade_in_ms = v.to_f64 }
+        opts.on("--fade-out MS", "Raised-cosine fade-out duration in ms (default: 0)") { |v| fade_out_ms = v.to_f64 }
+        opts.on("--pitch-semitones ST", "Pitch shift in semitones [-48..48]") { |v| pitch_st = v.to_f64 }
+        opts.on("--format FMT", "Output format: ogg, wav, aiff, or mp3 (default: inferred from -o)") { |v| explicit_format = Format.parse(v) }
+        opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
+        opts.on("--bitrate KBPS", "MP3 CBR bitrate in kbps (8..320)") { |v| opts_cfg.bitrate = v.to_i32 }
+        opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
+        opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
+        opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32 }
+        opts.on("--mono", "Downmix to mono") { opts_cfg.channels = 1 }
+        opts.on("--target-lufs DB", "Normalize loudness in LUFS") { |v| opts_cfg.target_lufs = v.to_f64 }
+        opts.on("--target-peak DB", "Normalize sample peak in dBFS") { |v| opts_cfg.target_peak_db = v.to_f64 }
+        opts.on("--ceiling DB", "Limiter ceiling in dBFS") { |v| opts_cfg.ceiling_db = v.to_f64; ceiling_set = true }
+        opts.on("--no-limiter", "Disable ceiling peak limiter") { no_limiter = true; opts_cfg.ceiling_db = nil }
+        opts.on("--dither", "Apply deterministic TPDF dither when encoding 16/24-bit WAV or AIFF") { opts_cfg.dither = true }
+        opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| inputs.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("chime slice requires exactly one input audio file") unless inputs.size == 1
+      dest = out_path
+      raise ValidationError.new("chime slice requires -o / --output") unless dest
+
+      opts_cfg.format = explicit_format || Format.from_extension?(dest) || Format::WAV
+      if !no_limiter && !ceiling_set && (!opts_cfg.target_lufs.nil? || !opts_cfg.target_peak_db.nil?)
+        opts_cfg.ceiling_db = -1.0
+      end
+
+      buf = Chime.read(inputs[0])
+      slice_res = Transforms::Slicer.extract(
+        buf,
+        at_sec: at_sec,
+        window_ms: window_ms,
+        duration_ms: duration_ms,
+        onset_threshold_db: onset_thresh_db,
+        fade_in_ms: fade_in_ms,
+        fade_out_ms: fade_out_ms,
+        pitch_semitones: pitch_st
+      )
+      cook_res = Cooker.cook_buffer_to_file(
+        slice_res.buffer,
+        dest,
+        opts_cfg,
+        input_label: inputs[0],
+        is_loop: false
+      )
+
+      if json_output
+        out_obj = SliceOutput.new(
+          input_path: cook_res.input_path,
+          output_path: cook_res.output_path,
+          onset_sec: slice_res.onset_sec.round(6),
+          peak_sec: slice_res.peak_sec.round(6),
+          duration_sec: cook_res.info.duration_sec.round(6),
+          info: cook_res.info,
+          metrics: cook_res.metrics,
+          warnings: cook_res.warnings
+        )
+        stdout.puts out_obj.to_pretty_json
+      else
+        stdout.puts "Sliced #{cook_res.input_path} [onset=#{slice_res.onset_sec.round(4)}s, peak=#{slice_res.peak_sec.round(4)}s] -> #{cook_res.output_path} (#{cook_res.info.sample_rate}Hz #{cook_res.info.channels}ch, #{cook_res.info.duration_sec.round(3)}s, peak #{cook_res.metrics.peak_dbfs.round(2)} dBFS)"
       end
       0
     end
 
     private def self.handle_check(args : Array(String), stdout : IO) : Int32
       cfg = Checker::Config.new
+      cli_set = Set(Symbol).new
+      loop_globs = [] of String
+      config_path : String? = nil
       json_output = false
       help_requested = false
       paths = [] of String
 
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: chime check <paths...> [options]"
-        opts.on("--max-duration SEC", "Maximum duration in seconds") { |v| cfg.max_duration_sec = v.to_f64 }
-        opts.on("--min-duration SEC", "Minimum duration in seconds") { |v| cfg.min_duration_sec = v.to_f64 }
-        opts.on("--max-file-size BYTES", "Maximum disk size in bytes") { |v| cfg.max_file_size = v.to_i64 }
-        opts.on("--max-ram BYTES", "Maximum decoded PCM RAM in bytes") { |v| cfg.max_ram_bytes = v.to_i64 }
-        opts.on("--sample-rate HZ", "Required sample rate") { |v| cfg.expected_sample_rate = v.to_i32 }
-        opts.on("--channels N", "Required channel count") { |v| cfg.expected_channels = v.to_i32 }
-        opts.on("--mono", "Require mono audio") { cfg.require_mono = true }
-        opts.on("--max-peak DB", "Maximum sample peak dBFS") { |v| cfg.max_peak_db = v.to_f64 }
-        opts.on("--max-true-peak DB", "Maximum 4x oversampled true peak dBTP") { |v| cfg.max_true_peak_dbtp = v.to_f64 }
-        opts.on("--min-lufs DB", "Minimum integrated LUFS") { |v| cfg.min_lufs = v.to_f64 }
-        opts.on("--max-lufs DB", "Maximum integrated LUFS") { |v| cfg.max_lufs = v.to_f64 }
-        opts.on("--min-rms DB", "Minimum RMS dBFS") { |v| cfg.min_rms_db = v.to_f64 }
-        opts.on("--max-rms DB", "Maximum RMS dBFS") { |v| cfg.max_rms_db = v.to_f64 }
-        opts.on("--forbid-clipping", "Fail on clipping samples") { cfg.forbid_clipping = true }
-        opts.on("--max-dc FLOAT", "Maximum absolute DC offset") { |v| cfg.max_dc_offset = v.to_f64 }
-        opts.on("--max-leading-silence MS", "Maximum leading silence in ms") { |v| cfg.max_leading_silence_ms = v.to_f64 }
-        opts.on("--max-trailing-silence MS", "Maximum trailing silence in ms") { |v| cfg.max_trailing_silence_ms = v.to_f64 }
-        opts.on("--forbid-fake-stereo", "Fail on dual-mono (identical L/R) stereo audio") { cfg.forbid_fake_stereo = true }
-        opts.on("--min-phase-correlation FLOAT", "Minimum stereo L/R phase correlation [-1..1]") { |v| cfg.min_stereo_correlation = v.to_f64 }
-        opts.on("--max-loop-seam DB", "Maximum loop wrap discontinuity dBFS on *_loop files") { |v| cfg.max_loop_seam_db = v.to_f64 }
-        opts.on("--max-lra LU", "Maximum EBU R128 loudness range in LU") { |v| cfg.max_lra_lu = v.to_f64 }
-        opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = Target.parse(v) }
+        opts.on("--config PATH", "Per-glob audio budget config (YAML or JSON)") { |v| config_path = v }
+        opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v; cli_set << :loop_globs }
+        opts.on("--max-duration SEC", "Maximum duration in seconds") { |v| cfg.max_duration_sec = v.to_f64; cli_set << :max_duration }
+        opts.on("--min-duration SEC", "Minimum duration in seconds") { |v| cfg.min_duration_sec = v.to_f64; cli_set << :min_duration }
+        opts.on("--max-file-size BYTES", "Maximum disk size in bytes") { |v| cfg.max_file_size = v.to_i64; cli_set << :max_file_size }
+        opts.on("--max-ram BYTES", "Maximum decoded PCM RAM in bytes") { |v| cfg.max_ram_bytes = v.to_i64; cli_set << :max_ram }
+        opts.on("--sample-rate HZ", "Required sample rate") { |v| cfg.expected_sample_rate = v.to_i32; cli_set << :sample_rate }
+        opts.on("--channels N", "Required channel count") { |v| cfg.expected_channels = v.to_i32; cli_set << :channels }
+        opts.on("--mono", "Require mono audio") { cfg.require_mono = true; cli_set << :require_mono }
+        opts.on("--max-peak DB", "Maximum sample peak dBFS") { |v| cfg.max_peak_db = v.to_f64; cli_set << :max_peak }
+        opts.on("--max-true-peak DB", "Maximum 4x oversampled true peak dBTP") { |v| cfg.max_true_peak_dbtp = v.to_f64; cli_set << :max_true_peak }
+        opts.on("--min-lufs DB", "Minimum integrated LUFS") { |v| cfg.min_lufs = v.to_f64; cli_set << :min_lufs }
+        opts.on("--max-lufs DB", "Maximum integrated LUFS") { |v| cfg.max_lufs = v.to_f64; cli_set << :max_lufs }
+        opts.on("--min-rms DB", "Minimum RMS dBFS") { |v| cfg.min_rms_db = v.to_f64; cli_set << :min_rms }
+        opts.on("--max-rms DB", "Maximum RMS dBFS") { |v| cfg.max_rms_db = v.to_f64; cli_set << :max_rms }
+        opts.on("--forbid-clipping", "Fail on clipping samples") { cfg.forbid_clipping = true; cli_set << :forbid_clipping }
+        opts.on("--max-dc FLOAT", "Maximum absolute DC offset") { |v| cfg.max_dc_offset = v.to_f64; cli_set << :max_dc }
+        opts.on("--max-leading-silence MS", "Maximum leading silence in ms") { |v| cfg.max_leading_silence_ms = v.to_f64; cli_set << :max_leading_silence }
+        opts.on("--max-trailing-silence MS", "Maximum trailing silence in ms") { |v| cfg.max_trailing_silence_ms = v.to_f64; cli_set << :max_trailing_silence }
+        opts.on("--forbid-fake-stereo", "Fail on dual-mono (identical L/R) stereo audio") { cfg.forbid_fake_stereo = true; cli_set << :forbid_fake_stereo }
+        opts.on("--min-phase-correlation FLOAT", "Minimum stereo L/R phase correlation [-1..1]") { |v| cfg.min_stereo_correlation = v.to_f64; cli_set << :min_phase_correlation }
+        opts.on("--max-loop-seam DB", "Maximum loop wrap discontinuity dBFS on looping files") { |v| cfg.max_loop_seam_db = v.to_f64; cli_set << :max_loop_seam }
+        opts.on("--max-lra LU", "Maximum EBU R128 loudness range in LU") { |v| cfg.max_lra_lu = v.to_f64; cli_set << :max_lra }
+        opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = Target.parse(v); cli_set << :target }
         opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| cfg.jobs = v.to_i32 }
         opts.on("--strict", "Treat warnings as errors") { cfg.strict = true }
         opts.on("--json", "Emit JSON output") { json_output = true }
@@ -203,8 +422,12 @@ module Chime
       parser.parse(args)
       return 0 if help_requested
       raise ValidationError.new("chime check requires at least one path") if paths.empty?
+      cfg.loop_globs = loop_globs unless loop_globs.empty?
 
-      report = if paths.size == 1 && File.file?(paths[0]) && File.extname(paths[0]).downcase.in?(".yml", ".yaml")
+      report = if cpath = config_path
+                 budget_cfg = Checker::BudgetConfig.load(cpath)
+                 Checker.run(paths, budget_cfg, cli_config: cfg, cli_set: cli_set)
+               elsif paths.size == 1 && File.file?(paths[0]) && File.extname(paths[0]).downcase.in?(".yml", ".yaml")
                  Manifest.load(paths[0]).check(paths[0], strict: cfg.strict?, jobs: cfg.jobs)
                else
                  Checker.run(paths, cfg)
@@ -224,14 +447,16 @@ module Chime
 
     private def self.handle_godot_imports(args : Array(String), stdout : IO) : Int32
       opts_cfg = Godot::ImportEnforcer::Options.new
+      loop_globs = [] of String
       json_output = false
       help_requested = false
       paths = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--wav-compress MODE] [--jobs N] [--json]"
+        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--loop-glob GLOB] [--wav-compress MODE] [--jobs N] [--json]"
         opts.on("--check", "Verify .import files without modifying; exit 2 on non-compliance") { opts_cfg.check = true }
         opts.on("--dry-run", "Report changes without writing .import files") { opts_cfg.dry_run = true }
+        opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v }
         opts.on("--wav-compress MODE", "Godot WAV compress/mode for large WAVs (default: 2 = QOA)") { |v| opts_cfg.large_wav_compress_mode = v.to_i32 }
         opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| opts_cfg.jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
@@ -241,6 +466,7 @@ module Chime
       parser.parse(args)
       return 0 if help_requested
       raise ValidationError.new("chime godot-imports requires at least one path") if paths.empty?
+      opts_cfg.loop_globs = loop_globs unless loop_globs.empty?
 
       report = Godot::ImportEnforcer.run(paths, opts_cfg)
       if json_output
@@ -260,18 +486,24 @@ module Chime
     private def self.handle_godot_randomizer(args : Array(String), stdout : IO) : Int32
       res_root : String? = nil
       out_dir : String? = nil
+      manifest_path : String? = nil
       mode = Godot::RandomizerEmitter::PlaybackMode::RandomNoRepeats
       random_pitch = 1.1
       random_volume_db = 0.0
       min_group = 2
+      group_suffix_regex : String? = nil
+      output_suffix = ""
       json_output = false
       help_requested = false
       dirs = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime godot-randomizer <dir> --res-root <root> [-o <out_dir>] [options]"
+        opts.banner = "Usage: chime godot-randomizer <dir_or_manifest> [--res-root <root>] [-o <out_dir>] [options]"
         opts.on("--res-root PATH", "Godot project res:// root directory") { |v| res_root = v }
         opts.on("-o PATH", "--output PATH", "Output directory for .tres resources (default: input dir)") { |v| out_dir = v }
+        opts.on("--manifest PATH", "JSON/YAML manifest defining explicit randomizers and/or directory scans") { |v| manifest_path = v }
+        opts.on("--group-suffix-regex REGEX", "Regex matching variation suffix on filename stem (e.g. '[_-](\\d+)$')") { |v| group_suffix_regex = v }
+        opts.on("--output-suffix SUFFIX", "Suffix appended before .tres (e.g. '_randomizer')") { |v| output_suffix = v }
         opts.on("--mode MODE", "Playback mode: random_no_repeats, random, or sequential") { |v| mode = Godot::RandomizerEmitter::PlaybackMode.parse(v) }
         opts.on("--random-pitch F", "Pitch randomization factor >= 1.0 (default: 1.1)") { |v| random_pitch = v.to_f64 }
         opts.on("--random-volume-db DB", "Random volume offset in dB (default: 0.0)") { |v| random_volume_db = v.to_f64 }
@@ -282,7 +514,24 @@ module Chime
       end
       parser.parse(args)
       return 0 if help_requested
-      raise ValidationError.new("chime godot-randomizer requires exactly one audio directory") unless dirs.size == 1
+
+      mpath = manifest_path
+      if mpath.nil? && dirs.size == 1 && File.file?(dirs[0]) && File.extname(dirs[0]).downcase.in?(".yml", ".yaml", ".json")
+        mpath = dirs[0]
+      end
+
+      if mp = mpath
+        report = Godot::RandomizerEmitter.emit_from_manifest(mp, res_root_override: res_root)
+        if json_output
+          stdout.puts report.to_pretty_json
+        else
+          stdout.puts "Processed #{report.total} AudioStreamRandomizer resource(s) (#{report.written} written, #{report.unchanged} unchanged):"
+          report.paths.each { |path| stdout.puts "  #{path}" }
+        end
+        return 0
+      end
+
+      raise ValidationError.new("chime godot-randomizer requires exactly one audio directory (or --manifest)") unless dirs.size == 1
       root = res_root
       raise ValidationError.new("chime godot-randomizer requires --res-root") unless root
 
@@ -290,7 +539,9 @@ module Chime
         playback_mode: mode,
         random_pitch: random_pitch,
         random_volume_offset_db: random_volume_db,
-        min_group_size: min_group
+        min_group_size: min_group,
+        group_suffix_regex: group_suffix_regex,
+        output_suffix: output_suffix
       )
       written = Godot::RandomizerEmitter.emit_for_directory(dirs[0], root, output_dir: out_dir, options: opts_cfg)
 

@@ -12,9 +12,16 @@ module Chime
         return buffer.clone if buffer.sample_rate == target_rate
         return AudioBuffer.zeros(0, buffer.channels, target_rate) if buffer.frames == 0
 
-        src_rate = buffer.sample_rate.to_f64
-        dst_rate = target_rate.to_f64
-        ratio = dst_rate / src_rate
+        ratio = target_rate.to_f64 / buffer.sample_rate.to_f64
+        resample_by_ratio(buffer, ratio, target_rate)
+      end
+
+      def self.resample_by_ratio(buffer : AudioBuffer, ratio : Float64, target_rate : Int32 = buffer.sample_rate) : AudioBuffer
+        raise ValidationError.new("resample ratio must be > 0 (got #{ratio})") unless ratio.finite? && ratio > 0.0
+        raise ValidationError.new("target_rate must be >= 1 (got #{target_rate})") if target_rate < 1
+        return buffer.clone if (ratio - 1.0).abs < 1e-12 && buffer.sample_rate == target_rate
+        return AudioBuffer.zeros(0, buffer.channels, target_rate) if buffer.frames == 0
+
         inv_ratio = 1.0 / ratio
         cutoff = ratio < 1.0 ? ratio : 1.0
         support = LANCZOS_A.to_f64 / cutoff

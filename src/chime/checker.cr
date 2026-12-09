@@ -27,6 +27,7 @@ module Chime
       property max_loop_seam_db : Float64?
       property max_lra_lu : Float64?
       property target : Target?
+      property loop_globs : Array(String)?
       property? strict : Bool
       property jobs : Int32
 
@@ -53,6 +54,7 @@ module Chime
         @max_loop_seam_db : Float64? = nil,
         @max_lra_lu : Float64? = nil,
         @target : Target? = nil,
+        @loop_globs : Array(String)? = nil,
         @strict : Bool = false,
         @jobs : Int32 = Parallel.default_jobs,
       )
@@ -113,8 +115,49 @@ module Chime
         error_count: error_count,
         warning_count: warning_count,
         passed: passed,
+        issues: all_issues_sorted?(issues)
+      )
+    end
+
+    def self.run(
+      paths : Array(String),
+      budget_config : BudgetConfig,
+      cli_config : Config = Config.new,
+      cli_set : Set(Symbol) = Set(Symbol).new,
+    ) : Report
+      files = Inspector.collect_files(paths)
+      base_dirs = paths.select { |path| Dir.exists?(path) }.map { |path| File.expand_path(path) }
+      base_dirs << budget_config.config_dir unless base_dirs.includes?(budget_config.config_dir)
+
+      results = Parallel.map(files, jobs: cli_config.jobs) do |path|
+        eff_cfg = budget_config.resolve_for(path, base_dirs, cli_config, cli_set)
+        {eff_cfg.strict?, check_file(path, eff_cfg)}
+      end
+
+      issues = [] of AuditIssue
+      strict_failed = false
+      results.each do |(file_strict, file_issues)|
+        issues.concat(file_issues)
+        if file_strict && file_issues.any?(&.severity.warning?)
+          strict_failed = true
+        end
+      end
+
+      error_count = issues.count(&.severity.error?)
+      warning_count = issues.count(&.severity.warning?)
+      passed = error_count == 0 && !strict_failed && (!cli_config.strict? || warning_count == 0)
+
+      Report.new(
+        files_checked: files.size,
+        error_count: error_count,
+        warning_count: warning_count,
+        passed: passed,
         issues: issues
       )
+    end
+
+    private def self.all_issues_sorted?(issues : Array(AuditIssue)) : Array(AuditIssue)
+      issues
     end
 
     private def self.check_file(path : String, config : Config) : Array(AuditIssue)
@@ -172,7 +215,7 @@ module Chime
           need_loudness = !config.min_lufs.nil? || !config.max_lufs.nil? || !config.max_lra_lu.nil?
           need_lra = !config.max_lra_lu.nil?
           need_stereo = config.forbid_fake_stereo? || !config.min_stereo_correlation.nil?
-          need_seam = !config.max_loop_seam_db.nil? && Chime.loop_asset?(path, info)
+          need_seam = !config.max_loop_seam_db.nil? && Chime.loop_asset?(path, info, loop_globs: config.loop_globs)
           metrics = Analyzer.analyze(
             buf,
             loop_region: info.loop_region,
@@ -229,16 +272,18 @@ module Chime
             end
           end
 
+          mp3_pad_ms = info.format.mp3? ? Codec::MP3.uncompensated_padding_ms(bytes) : 0.0
+
           if max_lead = config.max_leading_silence_ms
             lead_ms = metrics.leading_silence_sec * 1000.0
-            if lead_ms > max_lead
+            if lead_ms > max_lead + mp3_pad_ms
               issues << AuditIssue.new(path, "chime.max_leading_silence_ms", Severity::Error, "Leading silence #{lead_ms.round(2)} ms exceeds max #{max_lead} ms")
             end
           end
 
           if max_trail = config.max_trailing_silence_ms
             trail_ms = metrics.trailing_silence_sec * 1000.0
-            if trail_ms > max_trail
+            if trail_ms > max_trail + mp3_pad_ms
               issues << AuditIssue.new(path, "chime.max_trailing_silence_ms", Severity::Error, "Trailing silence #{trail_ms.round(2)} ms exceeds max #{max_trail} ms")
             end
           end
@@ -256,7 +301,7 @@ module Chime
           end
 
           if max_seam = config.max_loop_seam_db
-            if Chime.loop_asset?(path, info) && metrics.loop_seam_db > max_seam
+            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs) && metrics.loop_seam_db > max_seam
               issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
             end
           end
@@ -270,7 +315,7 @@ module Chime
       end
 
       if config.target.try(&.godot4?)
-        issues.concat(Godot::ImportAuditor.audit(path, info))
+        issues.concat(Godot::ImportAuditor.audit(path, info, loop_globs: config.loop_globs))
       end
 
       issues

@@ -1,8 +1,70 @@
 module Chime
   module Codec
-    # Shared buffered PCM quantization, deterministic TPDF dithering, and sample-count bounds checking.
+    # Shared buffered PCM quantization, raw PCM decoding, deterministic TPDF dithering, and sample-count bounds checking.
     module PCM
       WRITE_CHUNK_BYTES = 24_576 # Divisible by 2, 3, 4, and 8 bytes/sample
+
+      enum RawFormat
+        F32LE
+        S16LE
+
+        def self.parse(str : String) : RawFormat
+          case str.strip.downcase
+          when "f32le" then F32LE
+          when "s16le" then S16LE
+          else
+            raise ValidationError.new("Unsupported raw PCM format '#{str}' (expected f32le or s16le)")
+          end
+        end
+
+        def label : String
+          case self
+          in F32LE then "f32le"
+          in S16LE then "s16le"
+          end
+        end
+
+        def bytes_per_sample : Int32
+          case self
+          in F32LE then 4
+          in S16LE then 2
+          end
+        end
+      end
+
+      def self.decode_raw(bytes : Bytes, format : RawFormat, sample_rate : Int32, channels : Int32) : AudioBuffer
+        raise ValidationError.new("input sample_rate must be >= 1 (got #{sample_rate})") if sample_rate < 1
+        raise ValidationError.new("input channels must be >= 1 (got #{channels})") if channels < 1
+
+        bps = format.bytes_per_sample
+        frame_bytes = bps * channels
+        unless bytes.size % frame_bytes == 0
+          raise FormatError.new("Raw #{format.label} byte length #{bytes.size} is not aligned to #{channels}ch frames (#{frame_bytes} bytes/frame)")
+        end
+
+        frames = (bytes.size // frame_bytes).to_i64
+        total_samples = checked_sample_count(frames, channels, "Raw PCM")
+        samples = Slice(Float32).new(total_samples)
+
+        case format
+        in RawFormat::F32LE
+          i = 0
+          while i < total_samples
+            val = IO::ByteFormat::LittleEndian.decode(Float32, bytes[i * 4, 4])
+            samples[i] = val.finite? ? val : 0.0_f32
+            i += 1
+          end
+        in RawFormat::S16LE
+          i = 0
+          while i < total_samples
+            ival = IO::ByteFormat::LittleEndian.decode(Int16, bytes[i * 2, 2])
+            samples[i] = ival.to_f32 / 32768.0_f32
+            i += 1
+          end
+        end
+
+        AudioBuffer.new(samples, channels, sample_rate)
+      end
 
       def self.tpdf_seed(buffer : AudioBuffer) : UInt64
         ((buffer.channels.to_u64 << 48) ^ (buffer.sample_rate.to_u64 << 16) ^ buffer.frames.to_u64) | 0x9E37_79B9_7F4A_7C15_u64
