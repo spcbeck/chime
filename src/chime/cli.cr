@@ -110,6 +110,8 @@ module Chime
         opts.on("--target-peak DB", "Normalize sample peak in dBFS") { |v| opts_cfg.target_peak_db = v.to_f64 }
         opts.on("--ceiling DB", "Limiter ceiling in dBFS") { |v| opts_cfg.ceiling_db = v.to_f64 }
         opts.on("--no-limiter", "Disable ceiling peak limiter") { opts_cfg.ceiling_db = nil }
+        opts.on("--no-true-peak-limit", "Limit sample peaks only instead of 4x true peaks") { opts_cfg.true_peak_limit = false }
+        opts.on("--no-auto-headroom", "Disable automatic OGG post-encode headroom backoff") { opts_cfg.auto_headroom = false }
         opts.on("--dither", "Apply deterministic TPDF dither when encoding 16-bit WAV") { opts_cfg.dither = true }
         opts.on("--no-preserve-loops", "Do not copy WAV/OGG loop markers to output") { opts_cfg.preserve_loop_markers = false }
         opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }

@@ -49,15 +49,15 @@ module Chime
         AudioBuffer.new(dst, buffer.channels, buffer.sample_rate)
       end
 
-      # Lookahead linked-channel envelope limiter + hard safety clip guaranteeing `|x| <= ceiling_linear`.
+      # Lookahead linked-channel envelope limiter (with optional 4x oversampled true-peak detection).
       def self.limit(
         buffer : AudioBuffer,
         ceiling_dbfs : Float64 = -1.0,
         release_ms : Float64 = 50.0,
         lookahead_ms : Float64 = 5.0,
+        true_peak : Bool = true,
       ) : AudioBuffer
         frames = buffer.frames
-        channels = buffer.channels
         return buffer.clone if frames == 0
 
         ceiling = Analyzer.db_to_linear(ceiling_dbfs).to_f32
@@ -65,24 +65,62 @@ module Chime
         rel_coeff = Math.exp(-1.0 / rel_samples)
         la_frames = Math.max(0, (buffer.sample_rate.to_f64 * (lookahead_ms / 1000.0)).round.to_i32)
 
+        limited = apply_envelope_limit(buffer, ceiling, rel_coeff, la_frames, true_peak)
+
+        if true_peak
+          tp = Analyzer.compute_true_peak(limited)
+          if tp > ceiling.to_f64 * 1.0005
+            limited = apply_envelope_limit(limited, ceiling, rel_coeff, la_frames, true_peak: true)
+            tp = Analyzer.compute_true_peak(limited)
+          end
+          if tp > ceiling.to_f64
+            safety_scale = (ceiling.to_f64 / tp).to_f32
+            scaled = Slice(Float32).new(limited.samples.size)
+            limited.samples.each_with_index do |smp, idx|
+              scaled[idx] = (smp * safety_scale).clamp(-ceiling, ceiling)
+            end
+            limited = AudioBuffer.new(scaled, limited.channels, limited.sample_rate)
+          end
+        end
+
+        limited
+      end
+
+      private def self.apply_envelope_limit(
+        buffer : AudioBuffer,
+        ceiling : Float32,
+        rel_coeff : Float64,
+        la_frames : Int32,
+        true_peak : Bool,
+      ) : AudioBuffer
+        frames = buffer.frames
+        channels = buffer.channels
         src = buffer.samples
         target_gains = Array(Float64).new(frames, 1.0)
+        ceiling_f64 = ceiling.to_f64
 
-        f_idx = 0
-        while f_idx < frames
-          base = f_idx * channels
-          frame_peak = 0.0_f32
-          ch = 0
-          while ch < channels
-            av = src[base + ch].abs
-            frame_peak = av if av > frame_peak
-            ch += 1
+        if true_peak
+          frame_peaks = Analyzer.compute_frame_true_peaks(buffer)
+          f_idx = 0
+          while f_idx < frames
+            fp = frame_peaks[f_idx]
+            target_gains[f_idx] = ceiling_f64 / fp if fp > ceiling_f64
+            f_idx += 1
           end
-
-          if frame_peak > ceiling
-            target_gains[f_idx] = ceiling.to_f64 / frame_peak.to_f64
+        else
+          f_idx = 0
+          while f_idx < frames
+            base = f_idx * channels
+            frame_peak = 0.0_f32
+            ch = 0
+            while ch < channels
+              av = src[base + ch].abs
+              frame_peak = av if av > frame_peak
+              ch += 1
+            end
+            target_gains[f_idx] = ceiling_f64 / frame_peak.to_f64 if frame_peak > ceiling
+            f_idx += 1
           end
-          f_idx += 1
         end
 
         if la_frames > 0 && frames > 1
@@ -141,19 +179,40 @@ module Chime
         buffer : AudioBuffer,
         target_lufs : Float64 = -16.0,
         ceiling_dbfs : Float64? = -1.0,
+        true_peak : Bool = true,
+        max_iterations : Int32 = 4,
+        tolerance_lu : Float64 = 0.25,
       ) : AudioBuffer
+        raise ValidationError.new("max_iterations must be >= 1 (got #{max_iterations})") if max_iterations < 1
+        raise ValidationError.new("tolerance_lu must be > 0 (got #{tolerance_lu})") if tolerance_lu <= 0.0
         return buffer.clone if buffer.frames == 0
 
         cur_lufs = Analyzer.compute_integrated_lufs(buffer)
         return buffer.clone if cur_lufs <= Analyzer::FLOOR_DB + 1.0
 
-        gain_db = target_lufs - cur_lufs
-        gained = apply_gain_db(buffer, gain_db)
-        if ceil = ceiling_dbfs
-          limit(gained, ceiling_dbfs: ceil)
-        else
-          gained
+        ceil = ceiling_dbfs
+        unless ceil
+          return apply_gain_db(buffer, target_lufs - cur_lufs)
         end
+
+        cur = buffer.clone
+        max_iterations.times do |iter|
+          delta_db = (target_lufs - cur_lufs).clamp(-48.0, 36.0)
+          break if iter > 0 && delta_db.abs <= tolerance_lu
+
+          gained = apply_gain_db(cur, delta_db)
+          candidate = limit(gained, ceiling_dbfs: ceil, true_peak: true_peak)
+          cand_lufs = Analyzer.compute_integrated_lufs(candidate)
+
+          if iter == 0 || (cand_lufs - target_lufs).abs < (cur_lufs - target_lufs).abs - 0.05
+            cur = candidate
+            cur_lufs = cand_lufs
+          else
+            break
+          end
+        end
+
+        cur
       end
     end
   end

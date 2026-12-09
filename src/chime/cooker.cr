@@ -22,6 +22,8 @@ module Chime
     property target_lufs : Float64?
     property target_peak_db : Float64?
     property ceiling_db : Float64?
+    property? true_peak_limit : Bool
+    property? auto_headroom : Bool
     property? dither : Bool
     property? preserve_loop_markers : Bool
     property? verify_encoded : Bool
@@ -46,6 +48,8 @@ module Chime
       @target_lufs : Float64? = nil,
       @target_peak_db : Float64? = nil,
       @ceiling_db : Float64? = -1.0,
+      @true_peak_limit : Bool = true,
+      @auto_headroom : Bool = true,
       @dither : Bool = false,
       @preserve_loop_markers : Bool = true,
       @verify_encoded : Bool = true,
@@ -112,14 +116,19 @@ module Chime
       end
 
       if lufs = options.target_lufs
-        cur = Transforms::Normalize.normalize_lufs(cur, target_lufs: lufs, ceiling_dbfs: options.ceiling_db)
+        cur = Transforms::Normalize.normalize_lufs(
+          cur,
+          target_lufs: lufs,
+          ceiling_dbfs: options.ceiling_db,
+          true_peak: options.true_peak_limit?
+        )
       elsif peak_db = options.target_peak_db
         cur = Transforms::Normalize.normalize_peak(cur, target_dbfs: peak_db)
         if ceil = options.ceiling_db
-          cur = Transforms::Normalize.limit(cur, ceiling_dbfs: ceil)
+          cur = Transforms::Normalize.limit(cur, ceiling_dbfs: ceil, true_peak: options.true_peak_limit?)
         end
       elsif ceil = options.ceiling_db
-        cur = Transforms::Normalize.limit(cur, ceiling_dbfs: ceil)
+        cur = Transforms::Normalize.limit(cur, ceiling_dbfs: ceil, true_peak: options.true_peak_limit?)
       end
 
       cur
@@ -151,13 +160,34 @@ module Chime
                  end
 
       write_atomic(output_path, cooked, options, loop_region: out_loop)
-      info = Chime.inspect_file(output_path)
       metrics = if options.verify_encoded?
                   encoded_buf = Chime.read(output_path)
-                  analyzed = Analyzer.analyze(encoded_buf)
+                  analyzed = Analyzer.analyze(encoded_buf, loop_region: out_loop)
                   if ceil = options.ceiling_db
+                    if options.format.ogg? && options.auto_headroom?
+                      backoff_db = 0.0
+                      2.times do
+                        break unless encoded_exceeds_ceiling?(analyzed, ceil, options.true_peak_limit?)
+                        measured_peak = options.true_peak_limit? ? Math.max(analyzed.peak_dbfs, analyzed.true_peak_dbtp) : analyzed.peak_dbfs
+                        overshoot = Math.max(0.0, measured_peak - ceil)
+                        step = overshoot > 0.0 ? (overshoot + 0.15) : 0.2
+                        backoff_db = Math.min(3.0, backoff_db + step)
+                        adjusted = Transforms::Normalize.limit(
+                          cooked,
+                          ceiling_dbfs: ceil - backoff_db,
+                          true_peak: options.true_peak_limit?
+                        )
+                        write_atomic(output_path, adjusted, options, loop_region: out_loop)
+                        encoded_buf = Chime.read(output_path)
+                        analyzed = Analyzer.analyze(encoded_buf, loop_region: out_loop)
+                      end
+                    end
+
                     if analyzed.peak_dbfs > ceil + 0.1
                       warnings << "Encoded #{options.format.label.upcase} peak (#{analyzed.peak_dbfs.round(2)} dBFS) exceeded ceiling (#{ceil.round(2)} dBFS)"
+                    end
+                    if options.true_peak_limit? && analyzed.true_peak_dbtp > ceil + 0.1
+                      warnings << "Encoded #{options.format.label.upcase} true peak (#{analyzed.true_peak_dbtp.round(2)} dBTP) exceeded ceiling (#{ceil.round(2)} dBTP)"
                     end
                     if analyzed.clipping_samples > 0
                       warnings << "Encoded #{options.format.label.upcase} contains #{analyzed.clipping_samples} clipping sample(s)"
@@ -165,8 +195,9 @@ module Chime
                   end
                   analyzed
                 else
-                  Analyzer.analyze(cooked)
+                  Analyzer.analyze(cooked, loop_region: out_loop)
                 end
+      info = Chime.inspect_file(output_path)
 
       CookResult.new(
         input_path: input_path,
@@ -201,6 +232,16 @@ module Chime
       Parallel.map(pairs, jobs: jobs) do |(src, dst)|
         cook_file(src, dst, options)
       end
+    end
+
+    private def self.encoded_exceeds_ceiling?(
+      analyzed : SignalMetrics,
+      ceil : Float64,
+      check_true_peak : Bool,
+    ) : Bool
+      analyzed.peak_dbfs > ceil + 0.1 ||
+        (check_true_peak && analyzed.true_peak_dbtp > ceil + 0.1) ||
+        analyzed.clipping_samples > 0
     end
 
     private def self.write_atomic(

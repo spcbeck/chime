@@ -1,20 +1,20 @@
 # chime
 
-Pure-Crystal WAV, AIFF, FLAC & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` OGG Vorbis support, MP3 inspection (plus optional `-Dwith_mpg123` decode), ITU-R BS.1770-4 loudness/true-peak/LRA analysis, deterministic OGG encoding, acoustic deduplication, `chime.yml` manifests, and **Godot 4** `.import` + `AudioStreamRandomizer` tooling.
+Pure-Crystal WAV, AIFF, FLAC & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` OGG Vorbis support, `libmpg123` MP3 decoding/transcoding, ITU-R BS.1770-4 loudness/true-peak/LRA analysis, deterministic OGG encoding, acoustic deduplication, `chime.yml` manifests, and **Godot 4** `.import` + `AudioStreamRandomizer` tooling.
 
 ## Prerequisites
 
-`chime` links against system `libogg`, `libvorbis`, `libvorbisfile`, and `libvorbisenc`:
+`chime` links against system `libogg`, `libvorbis`, `libvorbisfile`, `libvorbisenc`, and `libmpg123`:
 
 ```sh
 # macOS (Homebrew)
-brew install libogg libvorbis
+brew install libogg libvorbis mpg123
 
 # Debian/Ubuntu
-sudo apt-get install libogg-dev libvorbis-dev
+sudo apt-get install libogg-dev libvorbis-dev libmpg123-dev
 ```
 
-Optional MP3 PCM decoding (`-Dwith_mpg123`) additionally links against `libmpg123` (`brew install mpg123` / `apt-get install libmpg123-dev`).
+To build without `libmpg123` (keeping pure-Crystal MP3 header inspection and `.mp3.import` auditing while disabling MP3 PCM decoding), pass `-Dwithout_mpg123`.
 
 ## Build & Test
 
@@ -22,7 +22,6 @@ Optional MP3 PCM decoding (`-Dwith_mpg123`) additionally links against `libmpg12
 shards build --release -Dexecution_context
 crystal spec
 crystal spec -Dexecution_context
-crystal spec -Dwith_mpg123
 ```
 
 ## CLI Commands
@@ -32,7 +31,7 @@ crystal spec -Dwith_mpg123
 chime inspect sfx/laser.ogg --metrics --json
 chime inspect assets/audio --metrics --jobs 8
 
-# Cook WAV/AIFF/FLAC -> high-passed, auto-mono, normalized, loop-crossfaded, deterministic OGG Vorbis
+# Cook WAV/AIFF/FLAC/MP3 -> high-passed, auto-mono, normalized, loop-crossfaded, deterministic OGG Vorbis
 chime cook raw/engine_loop.flac -o cooked/engine_loop.ogg --format ogg --quality 0.6 --sample-rate 44100 --highpass 40 --auto-mono --target-lufs -16 --ceiling -1.0 --trim-silence --loop-crossfade 100
 
 # Batch-cook a directory in parallel, or run a standalone chime.yml manifest

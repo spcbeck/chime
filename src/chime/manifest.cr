@@ -58,6 +58,8 @@ module Chime
       getter target_peak_db : Float64?
       getter ceiling_db : Float64?
       getter? no_limiter : Bool?
+      getter? true_peak_limit : Bool?
+      getter? auto_headroom : Bool?
       getter? dither : Bool?
       getter? preserve_loop_markers : Bool?
       getter? verify_encoded : Bool?
@@ -277,6 +279,8 @@ module Chime
         target_lufs: entry.target_lufs || d.try(&.target_lufs),
         target_peak_db: entry.target_peak_db || d.try(&.target_peak_db),
         ceiling_db: ceiling_db,
+        true_peak_limit: resolve_bool(entry.true_peak_limit?, d.try(&.true_peak_limit?), true),
+        auto_headroom: resolve_bool(entry.auto_headroom?, d.try(&.auto_headroom?), true),
         dither: resolve_bool(entry.dither?, d.try(&.dither?), false),
         preserve_loop_markers: resolve_bool(entry.preserve_loop_markers?, d.try(&.preserve_loop_markers?), true),
         verify_encoded: resolve_bool(entry.verify_encoded?, d.try(&.verify_encoded?), true)

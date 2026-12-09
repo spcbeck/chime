@@ -202,7 +202,7 @@ describe "Chime Phase C (AIFF, FLAC, MP3, .mp3.import, chime.yml)" do
     end
   end
 
-  it "inspects MP3 headers (CBR + ID3v2 + Xing), audits/enforces .mp3.import, and optionally decodes with mpg123" do
+  it "inspects MP3 headers (CBR + ID3v2 + Xing), audits/enforces .mp3.import, and decodes/transcodes MP3 via mpg123" do
     cbr = build_synthetic_mp3(frame_count: 10, with_id3: false, with_xing: false)
     Chime::Format.detect(cbr).should eq(Chime::Format::MP3)
     cbr_info = Chime::Codec.inspect(cbr, filename: "cbr.mp3")
@@ -237,11 +237,14 @@ describe "Chime Phase C (AIFF, FLAC, MP3, .mp3.import, chime.yml)" do
       File.read("#{mp3_path}.import").should contain("loop=true")
     end
 
-    {% if flag?(:with_mpg123) %}
+    {% unless flag?(:without_mpg123) %}
+      expect_raises(Chime::FormatError) { Chime.decode("ID3_NOT_AN_MP3_STREAM".to_slice, format: Chime::Format::MP3) }
+
       if lame_bin = Process.find_executable("lame")
         with_temp_dir do |dir|
           wav_in = File.join(dir, "tone.wav")
           mp3_out = File.join(dir, "tone.mp3")
+          ogg_out = File.join(dir, "tone.ogg")
           tone = Chime::AudioBuffer.sine(frames: 22050, sample_rate: 44100, channels: 2, frequency: 440.0, amplitude: 0.4_f32)
           Chime.write(wav_in, tone, format: Chime::Format::WAV)
           Process.run(lame_bin, ["--silent", wav_in, mp3_out]).success?.should be_true
@@ -249,10 +252,18 @@ describe "Chime Phase C (AIFF, FLAC, MP3, .mp3.import, chime.yml)" do
           dec.sample_rate.should eq(44100)
           dec.channels.should eq(2)
           Chime::Analyzer.analyze(dec).rms_dbfs.should be_close(-11.0, 2.0)
+
+          cooked = Chime::Cooker.cook_file(
+            mp3_out,
+            ogg_out,
+            Chime::CookOptions.new(format: Chime::Format::OGG, target_lufs: -16.0)
+          )
+          cooked.info.format.should eq(Chime::Format::OGG)
+          cooked.metrics.integrated_lufs.should be_close(-16.0, 1.0)
         end
       end
     {% else %}
-      expect_raises(Chime::FormatError, /with_mpg123/) { Chime.decode(cbr, format: Chime::Format::MP3) }
+      expect_raises(Chime::FormatError, /without_mpg123/) { Chime.decode(cbr, format: Chime::Format::MP3) }
     {% end %}
   end
 

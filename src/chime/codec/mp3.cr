@@ -1,6 +1,6 @@
 module Chime
   module Codec
-    # Pure-Crystal MP3 frame/Xing/VBRI header inspector, plus optional `-Dwith_mpg123` PCM decoding.
+    # Pure-Crystal MP3 frame/Xing/VBRI header inspector and `libmpg123` PCM decoder (opt out with `-Dwithout_mpg123`).
     module MP3
       private MPEG1_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
       private MPEG2_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
@@ -10,7 +10,7 @@ module Chime
       private SAMPLE_RATES_V25 = [11025, 12000, 8000]
 
       def self.decode_supported? : Bool
-        {% if flag?(:with_mpg123) %}
+        {% unless flag?(:without_mpg123) %}
           true
         {% else %}
           false
@@ -26,7 +26,7 @@ module Chime
         frame_size : Int32,
         side_info_offset : Int32
 
-      {% if flag?(:with_mpg123) %}
+      {% unless flag?(:without_mpg123) %}
         @[Link("mpg123")]
         lib LibMpg123
           alias Handle = Void*
@@ -35,11 +35,14 @@ module Chime
           NEED_MORE  =   -10
           NEW_FORMAT =   -11
           DONE       =   -12
+          ADD_FLAGS  =     2
+          QUIET      =  0x20
           ENC_FLOAT  = 0x200
 
           fun mpg123_init : Int32
           fun mpg123_new(decoder : UInt8*, error : Int32*) : Handle
           fun mpg123_delete(mh : Handle) : Void
+          fun mpg123_param(mh : Handle, type : Int32, value : LibC::Long, fvalue : Float64) : Int32
           fun mpg123_open_feed(mh : Handle) : Int32
           fun mpg123_close(mh : Handle) : Int32
           fun mpg123_format_none(mh : Handle) : Int32
@@ -117,13 +120,14 @@ module Chime
       end
 
       def self.decode(bytes : Bytes) : AudioBuffer
-        {% if flag?(:with_mpg123) %}
+        {% unless flag?(:without_mpg123) %}
           ensure_mpg123_init
           err = 0
           mh = LibMpg123.mpg123_new(Pointer(UInt8).null, pointerof(err))
           raise CodecError.new("mpg123_new failed (err=#{err})") if mh.null?
 
           begin
+            LibMpg123.mpg123_param(mh, LibMpg123::ADD_FLAGS, LibMpg123::QUIET, 0.0)
             LibMpg123.mpg123_format_none(mh)
             [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000].each do |rate|
               LibMpg123.mpg123_format(mh, LibC::Long.new(rate), 3, LibMpg123::ENC_FLOAT)
@@ -180,7 +184,7 @@ module Chime
           end
         {% else %}
           _ = bytes
-          raise FormatError.new("MP3 PCM decoding requires compiling chime with -Dwith_mpg123 (libmpg123)")
+          raise FormatError.new("MP3 PCM decoding disabled via -Dwithout_mpg123")
         {% end %}
       end
 

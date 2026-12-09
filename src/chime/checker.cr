@@ -163,7 +163,7 @@ module Chime
 
       if config.needs_signal_analysis?
         if info.format.mp3? && !Codec::MP3.decode_supported?
-          issues << AuditIssue.new(path, "chime.mp3_decode_unavailable", Severity::Warning, "Skipping signal checks for MP3 (chime built without -Dwith_mpg123)")
+          issues << AuditIssue.new(path, "chime.mp3_decode_unavailable", Severity::Warning, "Skipping signal checks for MP3 (chime built with -Dwithout_mpg123)")
         else
           buf = Chime.read(path)
           metrics = Analyzer.analyze(buf, loop_region: info.loop_region)

@@ -92,4 +92,41 @@ describe "Chime DSP transforms and signal analyzer" do
     )
     Chime::Analyzer.analyze(unconstrained).peak_dbfs.should be > -0.5
   end
+
+  it "limits 4x oversampled inter-sample true peaks and iteratively converges LUFS on transient SFX" do
+    # 1. fs/4 45-degree sine has -3.01 dBFS sample peak but ~0.0 dBTP true peak
+    frames = 2048
+    isp_buf = Chime::AudioBuffer.zeros(frames: frames, sample_rate: 48000, channels: 1)
+    frames.times do |idx|
+      isp_buf.set_sample(idx, 0, Math.sin(Math::PI * 0.5 * idx.to_f64 + Math::PI * 0.25).to_f32)
+    end
+
+    sample_only = Chime::Transforms::Normalize.limit(isp_buf, ceiling_dbfs: -1.0, true_peak: false)
+    Chime::Analyzer.analyze(sample_only).true_peak_dbtp.should be > -0.2
+
+    tp_limited = Chime::Transforms::Normalize.limit(isp_buf, ceiling_dbfs: -1.0, true_peak: true)
+    Chime::Analyzer.analyze(tp_limited).true_peak_dbtp.should be <= -0.99
+
+    # 2. High-crest SFX (loud short impulse + quiet sustained body) benefits from iterative LUFS convergence
+    sfx = Chime::AudioBuffer.zeros(frames: 48000, sample_rate: 48000, channels: 1)
+    sfx.frames.times do |idx|
+      body = 0.04 * Math.sin(Math::TAU * 440.0 * idx / 48000.0)
+      spike = (idx >= 2400 && idx < 2880) ? 0.8 * Math.sin(Math::TAU * 1000.0 * idx / 48000.0) : 0.0
+      sfx.set_sample(idx, 0, (body + spike).to_f32)
+    end
+
+    single_pass = Chime::Transforms::Normalize.normalize_lufs(sfx, target_lufs: -14.0, ceiling_dbfs: -1.0, max_iterations: 1)
+    iterative = Chime::Transforms::Normalize.normalize_lufs(sfx, target_lufs: -14.0, ceiling_dbfs: -1.0)
+    sp_lufs = Chime::Analyzer.analyze(single_pass).integrated_lufs
+    it_lufs = Chime::Analyzer.analyze(iterative).integrated_lufs
+    (it_lufs - (-14.0)).abs.should be < (sp_lufs - (-14.0)).abs
+    it_lufs.should be_close(-14.0, 0.35)
+    Chime::Analyzer.analyze(iterative).true_peak_dbtp.should be <= -0.99
+
+    # 3. Unreachable LUFS target terminates cleanly without exceeding true-peak ceiling
+    saturated = Chime::Transforms::Normalize.normalize_lufs(sfx, target_lufs: 0.0, ceiling_dbfs: -6.0)
+    sat_metrics = Chime::Analyzer.analyze(saturated)
+    sat_metrics.true_peak_dbtp.should be <= -5.99
+    sat_metrics.clipping_samples.should eq(0)
+  end
 end

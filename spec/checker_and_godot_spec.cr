@@ -44,6 +44,34 @@ describe "Chime Cooker, Checker, Godot ImportAuditor, and CLI" do
     end
   end
 
+  it "applies OGG post-encode auto-headroom so hot transient audio passes true-peak checks" do
+    with_temp_dir do |dir|
+      raw_wav = File.join(dir, "hot_isp.wav")
+      out_ogg = File.join(dir, "hot_isp.ogg")
+
+      buf = Chime::AudioBuffer.zeros(frames: 24000, sample_rate: 48000, channels: 1)
+      buf.frames.times do |idx|
+        env = idx < 12000 ? 0.9 : 0.25
+        buf.set_sample(idx, 0, (env * Math.sin(Math::PI * 0.5 * idx.to_f64 + Math::PI * 0.25)).to_f32)
+      end
+      Chime.write(raw_wav, buf, format: Chime::Format::WAV, bit_depth: 16)
+
+      res = Chime::Cooker.cook_file(
+        raw_wav,
+        out_ogg,
+        Chime::CookOptions.new(format: Chime::Format::OGG, quality: 0.4_f32, target_lufs: -12.0, ceiling_db: -1.0)
+      )
+      res.metrics.true_peak_dbtp.should be <= -0.9
+      res.metrics.clipping_samples.should eq(0)
+
+      chk = Chime::Checker.run(
+        [out_ogg],
+        Chime::Checker::Config.new(max_peak_db: -0.9, max_true_peak_dbtp: -0.9, forbid_clipping: true)
+      )
+      chk.passed?.should be_true
+    end
+  end
+
   it "batch-cooks directories in parallel preserving relative subdirectories" do
     with_temp_dir do |dir|
       src_dir = File.join(dir, "raw")

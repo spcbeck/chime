@@ -256,6 +256,67 @@ module Chime
       max_peak
     end
 
+    # Per-frame 4x oversampled polyphase FIR true-peak envelope across all channels.
+    def self.compute_frame_true_peaks(buffer : AudioBuffer) : Array(Float64)
+      frames = buffer.frames
+      channels = buffer.channels
+      samples = buffer.samples
+      peaks = Array(Float64).new(frames, 0.0)
+      return peaks if frames == 0 || samples.empty?
+
+      phases = TP_PHASES
+
+      ch = 0
+      while ch < channels
+        f_idx = 0
+        while f_idx < frames
+          frame_peak = peaks[f_idx]
+          center = samples[f_idx * channels + ch].abs.to_f64
+          frame_peak = center if center > frame_peak
+
+          if f_idx >= TP_HALF_TAPS && f_idx + (TP_TAPS - 1 - TP_HALF_TAPS) < frames
+            p_idx = 0
+            while p_idx < 3
+              taps = phases[p_idx]
+              acc = 0.0
+              base_frame = f_idx - TP_HALF_TAPS
+              t = 0
+              while t < TP_TAPS
+                acc += samples[(base_frame + t) * channels + ch].to_f64 * taps[t]
+                t += 1
+              end
+              av = acc.abs
+              frame_peak = av if av > frame_peak
+              p_idx += 1
+            end
+          else
+            p_idx = 0
+            while p_idx < 3
+              taps = phases[p_idx]
+              acc = 0.0
+              t = 0
+              while t < TP_TAPS
+                src_f = f_idx + t - TP_HALF_TAPS
+                if src_f >= 0 && src_f < frames
+                  acc += samples[src_f * channels + ch].to_f64 * taps[t]
+                end
+                t += 1
+              end
+              av = acc.abs
+              frame_peak = av if av > frame_peak
+              p_idx += 1
+            end
+          end
+
+          peaks[f_idx] = frame_peak
+          f_idx += 1
+        end
+        ch += 1
+      end
+
+      peaks
+    end
+
     # Second-order wrap discontinuity level (dBFS) across the end -> start loop boundary.
     def self.compute_loop_seam_db(buffer : AudioBuffer, loop_region : LoopRegion? = nil) : Float64
       frames = buffer.frames
