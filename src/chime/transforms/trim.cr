@@ -16,29 +16,42 @@ module Chime
         src = buffer.samples
 
         first_active : Int32? = nil
-        last_active = -1
-
         f_idx = 0
         while f_idx < frames
           base = f_idx * channels
-          active = false
           ch = 0
           while ch < channels
             if src[base + ch].abs >= thresh
-              active = true
+              first_active = f_idx
               break
             end
             ch += 1
           end
-
-          if active
-            first_active = f_idx if first_active.nil?
-            last_active = f_idx
-          end
+          break if first_active
           f_idx += 1
         end
 
         return AudioBuffer.zeros(0, channels, buffer.sample_rate) unless first_active
+
+        last_active = first_active
+        b_idx = frames - 1
+        while b_idx > first_active
+          base = b_idx * channels
+          found = false
+          ch = 0
+          while ch < channels
+            if src[base + ch].abs >= thresh
+              found = true
+              break
+            end
+            ch += 1
+          end
+          if found
+            last_active = b_idx
+            break
+          end
+          b_idx -= 1
+        end
 
         pad_frames = Math.max(0, ((pad_ms / 1000.0) * buffer.sample_rate.to_f64).round.to_i32)
         start_f = Math.max(0, first_active - pad_frames)

@@ -48,38 +48,12 @@ module Chime
         return issues unless File.file?(import_path)
 
         parsed = parse(File.read(import_path))
-        stem = File.basename(audio_path, File.extname(audio_path)).downcase
-        is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
+        is_loop = Chime.loop_asset?(audio_path, info)
         ext = File.extname(audio_path).downcase
 
         case ext
         when ".ogg", ".oga"
-          if importer = parsed.remap("importer")
-            if importer != "\"oggvorbisstr\""
-              issues << AuditIssue.new(
-                path: import_path,
-                rule: "godot4.audio_importer_mismatch",
-                severity: Severity::Error,
-                message: "OGG audio uses importer=#{importer} instead of \"oggvorbisstr\""
-              )
-            end
-          end
-
-          if is_loop && parsed.param("loop") == "false"
-            issues << AuditIssue.new(
-              path: import_path,
-              rule: "godot4.loop_disabled",
-              severity: Severity::Warning,
-              message: "Looping audio has loop=false in .import"
-            )
-          elsif !is_loop && parsed.param("loop") == "true"
-            issues << AuditIssue.new(
-              path: import_path,
-              rule: "godot4.non_loop_enabled",
-              severity: Severity::Warning,
-              message: "Non-looping OGG has loop=true in .import"
-            )
-          end
+          audit_stream_import(import_path, parsed, "\"oggvorbisstr\"", "OGG", is_loop, issues)
         when ".wav", ".wave"
           if importer = parsed.remap("importer")
             if importer != "\"wav\""
@@ -138,35 +112,46 @@ module Chime
             end
           end
         when ".mp3"
-          if importer = parsed.remap("importer")
-            if importer != "\"mp3\""
-              issues << AuditIssue.new(
-                path: import_path,
-                rule: "godot4.audio_importer_mismatch",
-                severity: Severity::Error,
-                message: "MP3 audio uses importer=#{importer} instead of \"mp3\""
-              )
-            end
-          end
+          audit_stream_import(import_path, parsed, "\"mp3\"", "MP3", is_loop, issues)
+        end
 
-          if is_loop && parsed.param("loop") == "false"
+        issues
+      end
+
+      private def self.audit_stream_import(
+        import_path : String,
+        parsed : ParsedImport,
+        expected_importer : String,
+        label : String,
+        is_loop : Bool,
+        issues : Array(AuditIssue),
+      ) : Nil
+        if importer = parsed.remap("importer")
+          if importer != expected_importer
             issues << AuditIssue.new(
               path: import_path,
-              rule: "godot4.loop_disabled",
-              severity: Severity::Warning,
-              message: "Looping MP3 has loop=false in .import"
-            )
-          elsif !is_loop && parsed.param("loop") == "true"
-            issues << AuditIssue.new(
-              path: import_path,
-              rule: "godot4.non_loop_enabled",
-              severity: Severity::Warning,
-              message: "Non-looping MP3 has loop=true in .import"
+              rule: "godot4.audio_importer_mismatch",
+              severity: Severity::Error,
+              message: "#{label} audio uses importer=#{importer} instead of #{expected_importer}"
             )
           end
         end
 
-        issues
+        if is_loop && parsed.param("loop") == "false"
+          issues << AuditIssue.new(
+            path: import_path,
+            rule: "godot4.loop_disabled",
+            severity: Severity::Warning,
+            message: "Looping #{label} has loop=false in .import"
+          )
+        elsif !is_loop && parsed.param("loop") == "true"
+          issues << AuditIssue.new(
+            path: import_path,
+            rule: "godot4.non_loop_enabled",
+            severity: Severity::Warning,
+            message: "Non-looping #{label} has loop=true in .import"
+          )
+        end
       end
     end
   end

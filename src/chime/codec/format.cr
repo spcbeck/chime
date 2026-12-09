@@ -101,14 +101,14 @@ module Chime
       raise FormatError.new("Unable to detect audio format#{filename ? " for '#{filename}'" : ""}")
     end
 
-    private def self.id3v2_payload_offset(bytes : Bytes) : Int32
+    def self.id3v2_payload_offset(bytes : Bytes) : Int32
       return 0 unless bytes.size >= 10 && bytes[0, 3] == "ID3".to_slice
       size = ((bytes[6].to_i32 & 0x7F) << 21) |
              ((bytes[7].to_i32 & 0x7F) << 14) |
              ((bytes[8].to_i32 & 0x7F) << 7) |
              (bytes[9].to_i32 & 0x7F)
       footer = (bytes[5] & 0x10_u8) != 0_u8 ? 10 : 0
-      10 + size + footer
+      Math.min(bytes.size, 10 + size + footer)
     end
 
     private def self.looks_like_mp3_frame?(bytes : Bytes) : Bool
@@ -136,6 +136,43 @@ module Chime
 
     def length_frames : Int64
       Math.max(0_i64, @end_frame - @start_frame)
+    end
+
+    def clamp(frames : Int64) : LoopRegion?
+      start_f = Math.min(@start_frame, frames)
+      end_f = Math.min(@end_frame, frames)
+      return if end_f < start_f
+      LoopRegion.new(start_f, end_f)
+    end
+
+    def self.from_vorbis_tags(tags : Enumerable(String), frames : Int64? = nil) : LoopRegion?
+      loop_start : Int64? = nil
+      loop_length : Int64? = nil
+      loop_end : Int64? = nil
+
+      tags.each do |tag|
+        if eq_idx = tag.index('=')
+          key = tag[0...eq_idx].strip.upcase
+          val = tag[(eq_idx + 1)..].strip
+          case key
+          when "LOOPSTART"  then loop_start = val.to_i64?
+          when "LOOPLENGTH" then loop_length = val.to_i64?
+          when "LOOPEND"    then loop_end = val.to_i64?
+          end
+        end
+      end
+
+      start_f = loop_start
+      return unless start_f && start_f >= 0
+      end_f = if len_f = loop_length
+                start_f + len_f
+              elsif e_f = loop_end
+                e_f
+              end
+      return unless end_f && end_f >= start_f
+
+      region = LoopRegion.new(start_f, end_f)
+      frames ? region.clamp(frames) : region
     end
   end
 

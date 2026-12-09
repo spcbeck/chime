@@ -40,9 +40,9 @@ module Chime
 
         Commands:
           inspect           Inspect container metadata and optional PCM signal metrics
-          cook              Process and encode WAV/OGG audio with DSP normalization and loop crossfade
+          cook              Process and encode WAV/OGG/AIFF audio with DSP normalization and loop crossfade
           check             Validate audio budgets and Godot 4 .import sidecars
-          godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import sidecar settings
+          godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings
           godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files for variation sets
           audit-dups        Detect exact PCM and acoustically equivalent duplicate audio files
         HELP
@@ -97,7 +97,7 @@ module Chime
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
         opts.on("--format FMT", "Output format: ogg, wav, or aiff") { |v| opts_cfg.format = Format.parse(v) }
         opts.on("--quality Q", "Vorbis quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
-        opts.on("--bit-depth BITS", "WAV bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
+        opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
         opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32 }
         opts.on("--mono", "Downmix to mono") { opts_cfg.channels = 1 }
@@ -112,7 +112,7 @@ module Chime
         opts.on("--no-limiter", "Disable ceiling peak limiter") { opts_cfg.ceiling_db = nil }
         opts.on("--no-true-peak-limit", "Limit sample peaks only instead of 4x true peaks") { opts_cfg.true_peak_limit = false }
         opts.on("--no-auto-headroom", "Disable automatic OGG post-encode headroom backoff") { opts_cfg.auto_headroom = false }
-        opts.on("--dither", "Apply deterministic TPDF dither when encoding 16-bit WAV") { opts_cfg.dither = true }
+        opts.on("--dither", "Apply deterministic TPDF dither when encoding 16/24-bit WAV or AIFF") { opts_cfg.dither = true }
         opts.on("--no-preserve-loops", "Do not copy WAV/OGG loop markers to output") { opts_cfg.preserve_loop_markers = false }
         opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }
         opts.on("--trim-silence", "Trim leading/trailing silence") { opts_cfg.trim_silence = true }
@@ -247,9 +247,11 @@ module Chime
         stdout.puts report.to_pretty_json
       else
         verb = (opts_cfg.check? || opts_cfg.dry_run?) ? "would modify" : "modified"
-        stdout.puts "Godot audio imports: #{report.total_files} total, #{report.compliant_files} compliant, #{report.modified_files} #{verb}, #{report.missing_asset_files} dangling"
+        err_suffix = report.error_files > 0 ? ", #{report.error_files} error(s)" : ""
+        stdout.puts "Godot audio imports: #{report.total_files} total, #{report.compliant_files} compliant, #{report.modified_files} #{verb}, #{report.missing_asset_files} dangling#{err_suffix}"
         report.modified_paths.each { |path| stdout.puts "  ~ #{path}" }
         report.missing_asset_paths.each { |path| stdout.puts "  ! missing backing audio: #{path}" }
+        report.error_paths.each { |path| stdout.puts "  ! error inspecting audio: #{path}" }
       end
 
       report.passed? ? 0 : 2

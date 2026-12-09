@@ -42,6 +42,11 @@ module Chime
 
         def read_bits_u64(n : Int32) : UInt64
           return 0_u64 if n == 0
+          if n > 32
+            hi = read_bits_u64(n - 32)
+            lo = read_bits_u64(32)
+            return (hi << 32) | lo
+          end
           while @bit_count < n
             raise FormatError.new("Unexpected EOF in FLAC bitstream") if @byte_pos >= @bytes.size
             @bit_buf = (@bit_buf << 8) | @bytes[@byte_pos].to_u64
@@ -49,7 +54,7 @@ module Chime
             @bit_count += 8
           end
           shift = @bit_count - n
-          mask = n == 64 ? UInt64::MAX : ((1_u64 << n) - 1_u64)
+          mask = (1_u64 << n) - 1_u64
           val = (@bit_buf >> shift) & mask
           @bit_count = shift
           @bit_buf &= shift == 0 ? 0_u64 : ((1_u64 << shift) - 1_u64)
@@ -72,15 +77,22 @@ module Chime
         def read_unary_zeros : Int32
           zeros = 0
           loop do
-            while @bit_count > 0
-              top_mask = 1_u64 << (@bit_count - 1)
-              if (@bit_buf & top_mask) != 0_u64
-                @bit_count -= 1
+            if @bit_count > 0
+              if @bit_buf == 0_u64
+                zeros += @bit_count
+                @bit_count = 0
+              else
+                leading = @bit_buf.leading_zeros_count.to_i32 - (64 - @bit_count)
+                zeros += leading
+                @bit_count -= leading + 1
                 @bit_buf &= @bit_count == 0 ? 0_u64 : ((1_u64 << @bit_count) - 1_u64)
                 return zeros
               end
-              @bit_count -= 1
-              zeros += 1
+            end
+
+            while @byte_pos < @bytes.size && @bytes[@byte_pos] == 0_u8
+              zeros += 8
+              @byte_pos += 1
             end
             raise FormatError.new("Unexpected EOF in FLAC unary code") if @byte_pos >= @bytes.size
             @bit_buf = @bytes[@byte_pos].to_u64
@@ -134,7 +146,7 @@ module Chime
         duration_sec = info.sample_rate > 0 ? (frames.to_f64 / info.sample_rate.to_f64) : 0.0
         decoded_ram_bytes = frames * info.channels.to_i64 * bytes_per_sample.to_i64
         bitrate_bps = duration_sec > 0.0 ? ((bytes.size.to_f64 * 8.0) / duration_sec).round.to_i64 : nil
-        clamped_loop = clamp_loop_region(loop_region, frames)
+        clamped_loop = loop_region.try(&.clamp(frames))
 
         AudioInfo.new(
           format: Format::FLAC,
@@ -162,9 +174,8 @@ module Chime
                       end
         pcm_out = Array(Float32).new(cap_samples)
 
-        max_ch = 8
-        max_block = Math.max(65535, stream_info.max_block_size)
-        ch_bufs = Array(Array(Int64)).new(max_ch) { Array(Int64).new(max_block, 0_i64) }
+        init_block = Math.max(4096, stream_info.max_block_size)
+        ch_bufs = Array(Array(Int64)).new(stream_info.channels) { Array(Int64).new(init_block, 0_i64) }
 
         until reader.eof?
           sync = reader.read_bits(15)
@@ -210,8 +221,9 @@ module Chime
               sub_bps += 1
             end
             buf = ch_bufs[ch]
-            buf.clear
-            block_size.times { buf << 0_i64 } if buf.size < block_size
+            if buf.size < block_size
+              (block_size - buf.size).times { buf << 0_i64 }
+            end
             decode_subframe(reader, block_size, sub_bps, buf)
           end
 
@@ -251,8 +263,13 @@ module Chime
           end
         end
 
-        slice = Slice(Float32).new(pcm_out.size)
-        pcm_out.to_unsafe.copy_to(slice.to_unsafe, pcm_out.size)
+        slice = if pcm_out.size == cap_samples
+                  Slice(Float32).new(pcm_out.to_unsafe, pcm_out.size)
+                else
+                  out_slice = Slice(Float32).new(pcm_out.size)
+                  pcm_out.to_unsafe.copy_to(out_slice.to_unsafe, pcm_out.size)
+                  out_slice
+                end
         AudioBuffer.new(slice, stream_info.channels, stream_info.sample_rate)
       end
 
@@ -279,13 +296,15 @@ module Chime
           reconstruct_fixed(order, block_size, out_buf)
         elsif sf_type >= 32
           order = sf_type - 31
+          raise FormatError.new("FLAC LPC order #{order} exceeds max supported 32") if order > 32
           raise FormatError.new("FLAC LPC order #{order} exceeds block_size #{block_size}") if order > block_size
           order.times { |idx| out_buf[idx] = reader.read_bits_i64(eff_bps) }
           qlp_prec = reader.read_bits(4).to_i32 + 1
           raise FormatError.new("Invalid FLAC LPC coefficient precision 16") if qlp_prec == 16
           qlp_shift = reader.read_bits_i64(5).to_i32
           raise FormatError.new("Negative FLAC LPC shift #{qlp_shift}") if qlp_shift < 0
-          coeffs = Array(Int64).new(order) { reader.read_bits_i64(qlp_prec) }
+          coeffs = StaticArray(Int64, 32).new(0_i64)
+          order.times { |idx| coeffs[idx] = reader.read_bits_i64(qlp_prec) }
           decode_residual(reader, block_size, order, out_buf)
           reconstruct_lpc(order, block_size, qlp_shift, coeffs, out_buf)
         else
@@ -361,7 +380,7 @@ module Chime
         order : Int32,
         block_size : Int32,
         shift : Int32,
-        coeffs : Array(Int64),
+        coeffs : StaticArray(Int64, 32),
         out_buf : Array(Int64),
       ) : Nil
         idx = order
@@ -377,16 +396,8 @@ module Chime
         end
       end
 
-      private def self.clamp_loop_region(raw : LoopRegion?, frames : Int64) : LoopRegion?
-        return unless lr = raw
-        start_f = Math.min(lr.start_frame, frames)
-        end_f = Math.min(lr.end_frame, frames)
-        return if end_f < start_f
-        LoopRegion.new(start_f, end_f)
-      end
-
       private def self.parse_metadata(bytes : Bytes) : {StreamInfo, LoopRegion?, Int32}
-        pos = skip_id3v2(bytes)
+        pos = Format.id3v2_payload_offset(bytes)
         if pos + 4 > bytes.size || bytes[pos, 4] != "fLaC".to_slice
           raise FormatError.new("Invalid FLAC signature (missing 'fLaC')")
         end
@@ -440,47 +451,17 @@ module Chime
         count = IO::ByteFormat::LittleEndian.decode(UInt32, data[pos.to_i32, 4]).to_i32
         pos += 4
 
-        loop_start : Int64? = nil
-        loop_length : Int64? = nil
-        loop_end : Int64? = nil
-
+        tags = Array(String).new(count)
         count.times do
           break if pos + 4 > data.size
           len = IO::ByteFormat::LittleEndian.decode(UInt32, data[pos.to_i32, 4]).to_i64
           pos += 4
           break if len < 0 || pos + len > data.size
-          tag = String.new(data[pos.to_i32, len.to_i32])
+          tags << String.new(data[pos.to_i32, len.to_i32])
           pos += len
-          if eq_idx = tag.index('=')
-            key = tag[0...eq_idx].strip.upcase
-            val = tag[(eq_idx + 1)..].strip
-            case key
-            when "LOOPSTART"  then loop_start = val.to_i64?
-            when "LOOPLENGTH" then loop_length = val.to_i64?
-            when "LOOPEND"    then loop_end = val.to_i64?
-            end
-          end
         end
 
-        start_f = loop_start
-        return unless start_f && start_f >= 0
-        end_f = if len_f = loop_length
-                  start_f + len_f
-                elsif e_f = loop_end
-                  e_f
-                end
-        return unless end_f && end_f >= start_f
-        LoopRegion.new(start_f, end_f)
-      end
-
-      private def self.skip_id3v2(bytes : Bytes) : Int32
-        return 0 unless bytes.size >= 10 && bytes[0, 3] == "ID3".to_slice
-        size = ((bytes[6].to_i32 & 0x7F) << 21) |
-               ((bytes[7].to_i32 & 0x7F) << 14) |
-               ((bytes[8].to_i32 & 0x7F) << 7) |
-               (bytes[9].to_i32 & 0x7F)
-        footer = (bytes[5] & 0x10_u8) != 0_u8 ? 10 : 0
-        10 + size + footer
+        LoopRegion.from_vorbis_tags(tags)
       end
     end
   end

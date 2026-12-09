@@ -65,12 +65,12 @@ module Chime
         rel_coeff = Math.exp(-1.0 / rel_samples)
         la_frames = Math.max(0, (buffer.sample_rate.to_f64 * (lookahead_ms / 1000.0)).round.to_i32)
 
-        limited = apply_envelope_limit(buffer, ceiling, rel_coeff, la_frames, true_peak)
+        limited, engaged = apply_envelope_limit(buffer, ceiling, rel_coeff, la_frames, true_peak)
 
-        if true_peak
+        if true_peak && engaged
           tp = Analyzer.compute_true_peak(limited)
           if tp > ceiling.to_f64 * 1.0005
-            limited = apply_envelope_limit(limited, ceiling, rel_coeff, la_frames, true_peak: true)
+            limited, _ = apply_envelope_limit(limited, ceiling, rel_coeff, la_frames, true_peak: true)
             tp = Analyzer.compute_true_peak(limited)
           end
           if tp > ceiling.to_f64
@@ -92,19 +92,23 @@ module Chime
         rel_coeff : Float64,
         la_frames : Int32,
         true_peak : Bool,
-      ) : AudioBuffer
+      ) : {AudioBuffer, Bool}
         frames = buffer.frames
         channels = buffer.channels
         src = buffer.samples
         target_gains = Array(Float64).new(frames, 1.0)
         ceiling_f64 = ceiling.to_f64
+        engaged = false
 
         if true_peak
           frame_peaks = Analyzer.compute_frame_true_peaks(buffer)
           f_idx = 0
           while f_idx < frames
             fp = frame_peaks[f_idx]
-            target_gains[f_idx] = ceiling_f64 / fp if fp > ceiling_f64
+            if fp > ceiling_f64
+              target_gains[f_idx] = ceiling_f64 / fp
+              engaged = true
+            end
             f_idx += 1
           end
         else
@@ -118,10 +122,15 @@ module Chime
               frame_peak = av if av > frame_peak
               ch += 1
             end
-            target_gains[f_idx] = ceiling_f64 / frame_peak.to_f64 if frame_peak > ceiling
+            if frame_peak > ceiling
+              target_gains[f_idx] = ceiling_f64 / frame_peak.to_f64
+              engaged = true
+            end
             f_idx += 1
           end
         end
+
+        return {buffer.clone, false} unless engaged
 
         if la_frames > 0 && frames > 1
           inv_la = 1.0 / la_frames.to_f64
@@ -157,7 +166,7 @@ module Chime
           f_idx += 1
         end
 
-        AudioBuffer.new(dst, channels, buffer.sample_rate)
+        {AudioBuffer.new(dst, channels, buffer.sample_rate), true}
       end
 
       def self.normalize_peak(buffer : AudioBuffer, target_dbfs : Float64 = -1.0) : AudioBuffer
@@ -196,17 +205,20 @@ module Chime
         end
 
         cur = buffer.clone
+        total_gain_db = 0.0
         max_iterations.times do |iter|
           delta_db = (target_lufs - cur_lufs).clamp(-48.0, 36.0)
           break if iter > 0 && delta_db.abs <= tolerance_lu
 
-          gained = apply_gain_db(cur, delta_db)
+          trial_gain_db = (total_gain_db + delta_db).clamp(-60.0, 60.0)
+          gained = apply_gain_db(buffer, trial_gain_db)
           candidate = limit(gained, ceiling_dbfs: ceil, true_peak: true_peak)
           cand_lufs = Analyzer.compute_integrated_lufs(candidate)
 
           if iter == 0 || (cand_lufs - target_lufs).abs < (cur_lufs - target_lufs).abs - 0.05
             cur = candidate
             cur_lufs = cand_lufs
+            total_gain_db = trial_gain_db
           else
             break
           end

@@ -155,8 +155,13 @@ module Chime
             end
           end
 
-          slice = Slice(Float32).new(pcm_out.size)
-          pcm_out.to_unsafe.copy_to(slice.to_unsafe, pcm_out.size)
+          slice = if pcm_out.size == cap_samples
+                    Slice(Float32).new(pcm_out.to_unsafe, pcm_out.size)
+                  else
+                    out_slice = Slice(Float32).new(pcm_out.size)
+                    pcm_out.to_unsafe.copy_to(out_slice.to_unsafe, pcm_out.size)
+                    out_slice
+                  end
           AudioBuffer.new(slice, channels, sample_rate)
         ensure
           LibVorbis.ov_clear(pointerof(vf))
@@ -238,40 +243,16 @@ module Chime
         vc = vc_ptr.value
         return if vc.comments <= 0 || vc.user_comments.null? || vc.comment_lengths.null?
 
-        loop_start : Int64? = nil
-        loop_length : Int64? = nil
-        loop_end : Int64? = nil
-
+        tags = Array(String).new(vc.comments)
         vc.comments.times do |idx|
           len = vc.comment_lengths[idx]
           next if len <= 0
           ptr = vc.user_comments[idx]
           next if ptr.null?
-          tag = String.new(Slice(UInt8).new(ptr, len))
-          if eq_idx = tag.index('=')
-            key = tag[0...eq_idx].strip.upcase
-            val = tag[(eq_idx + 1)..].strip
-            case key
-            when "LOOPSTART"  then loop_start = val.to_i64?
-            when "LOOPLENGTH" then loop_length = val.to_i64?
-            when "LOOPEND"    then loop_end = val.to_i64?
-            end
-          end
+          tags << String.new(Slice(UInt8).new(ptr, len))
         end
 
-        start_f = loop_start
-        return unless start_f && start_f >= 0
-        end_f = if len_f = loop_length
-                  start_f + len_f
-                elsif e_f = loop_end
-                  e_f
-                end
-        return unless end_f && end_f >= start_f
-
-        clamped_start = Math.min(start_f, frames)
-        clamped_end = Math.min(end_f, frames)
-        return if clamped_end < clamped_start
-        LoopRegion.new(clamped_start, clamped_end)
+        LoopRegion.from_vorbis_tags(tags, frames)
       end
 
       private def self.derive_serial(

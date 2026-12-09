@@ -119,7 +119,9 @@ module Chime
 
     private def self.check_file(path : String, config : Config) : Array(AuditIssue)
       issues = [] of AuditIssue
-      info = Chime.inspect_file(path)
+      bytes = Chime.read_bytes(path)
+      fmt = Format.detect(bytes, path)
+      info = Codec.inspect(bytes, filename: path, format: fmt)
 
       if max_dur = config.max_duration_sec
         if info.duration_sec > max_dur
@@ -165,8 +167,21 @@ module Chime
         if info.format.mp3? && !Codec::MP3.decode_supported?
           issues << AuditIssue.new(path, "chime.mp3_decode_unavailable", Severity::Warning, "Skipping signal checks for MP3 (chime built with -Dwithout_mpg123)")
         else
-          buf = Chime.read(path)
-          metrics = Analyzer.analyze(buf, loop_region: info.loop_region)
+          buf = Codec.decode(bytes, format: fmt, filename: path)
+          need_tp = !config.max_true_peak_dbtp.nil?
+          need_loudness = !config.min_lufs.nil? || !config.max_lufs.nil? || !config.max_lra_lu.nil?
+          need_lra = !config.max_lra_lu.nil?
+          need_stereo = config.forbid_fake_stereo? || !config.min_stereo_correlation.nil?
+          need_seam = !config.max_loop_seam_db.nil? && Chime.loop_asset?(path, info)
+          metrics = Analyzer.analyze(
+            buf,
+            loop_region: info.loop_region,
+            compute_true_peak: need_tp,
+            compute_loudness: need_loudness,
+            compute_lra: need_lra,
+            compute_stereo: need_stereo,
+            compute_loop_seam: need_seam
+          )
 
           if max_pk = config.max_peak_db
             if metrics.peak_dbfs > max_pk
@@ -241,9 +256,7 @@ module Chime
           end
 
           if max_seam = config.max_loop_seam_db
-            stem = File.basename(path, File.extname(path)).downcase
-            is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
-            if is_loop && metrics.loop_seam_db > max_seam
+            if Chime.loop_asset?(path, info) && metrics.loop_seam_db > max_seam
               issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
             end
           end

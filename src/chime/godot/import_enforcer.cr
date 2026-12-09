@@ -1,5 +1,4 @@
 require "json"
-require "random/secure"
 
 module Chime
   module Godot
@@ -40,8 +39,10 @@ module Chime
         getter modified_files : Int32
         getter compliant_files : Int32
         getter missing_asset_files : Int32
+        getter error_files : Int32
         getter modified_paths : Array(String)
         getter missing_asset_paths : Array(String)
+        getter error_paths : Array(String)
         getter duration_ms : Float64
         getter? passed : Bool
 
@@ -54,6 +55,8 @@ module Chime
           @missing_asset_paths : Array(String),
           @duration_ms : Float64,
           @passed : Bool,
+          @error_files : Int32 = 0,
+          @error_paths : Array(String) = [] of String,
         )
         end
       end
@@ -61,7 +64,8 @@ module Chime
       private record FileOutcome,
         path : String,
         changed : Bool,
-        missing_asset : Bool
+        missing_asset : Bool,
+        error_message : String? = nil
 
       def self.run(paths : Array(String), options : Options = Options.new) : Report
         started = Time.instant
@@ -75,11 +79,16 @@ module Chime
         modified = 0
         compliant = 0
         missing = 0
+        errors = 0
         modified_paths = [] of String
         missing_paths = [] of String
+        error_paths = [] of String
 
         outcomes.each do |res|
-          if res.missing_asset
+          if res.error_message
+            errors += 1
+            error_paths << res.path
+          elsif res.missing_asset
             missing += 1
             missing_paths << res.path
           elsif res.changed
@@ -92,7 +101,8 @@ module Chime
 
         modified_paths.sort!
         missing_paths.sort!
-        passed = missing == 0 && (!options.check? || modified == 0)
+        error_paths.sort!
+        passed = missing == 0 && errors == 0 && (!options.check? || modified == 0)
         elapsed = (Time.instant - started).total_milliseconds.round(2)
 
         Report.new(
@@ -103,7 +113,9 @@ module Chime
           modified_paths: modified_paths,
           missing_asset_paths: missing_paths,
           duration_ms: elapsed,
-          passed: passed
+          passed: passed,
+          error_files: errors,
+          error_paths: error_paths
         )
       end
 
@@ -123,10 +135,12 @@ module Chime
         updated, changed = update_params_section(orig, targets)
 
         if changed && !dry_or_check
-          write_atomic_text(imp_path, updated)
+          Chime.write_atomic_text(imp_path, updated)
         end
 
         FileOutcome.new(imp_path, changed, false)
+      rescue ex : Chime::Error
+        FileOutcome.new(imp_path, false, false, error_message: ex.message || "Failed to inspect backing audio")
       end
 
       private def self.compute_targets(
@@ -135,8 +149,7 @@ module Chime
         options : Options,
       ) : Hash(String, String)
         targets = {} of String => String
-        stem = File.basename(audio_path, File.extname(audio_path)).downcase
-        is_loop = stem.ends_with?("_loop") || !info.loop_region.nil?
+        is_loop = Chime.loop_asset?(audio_path, info)
 
         case info.format
         in Format::OGG, Format::MP3
@@ -273,18 +286,6 @@ module Chime
           on_add.call
         end
         out_lines.concat(trailing_blanks)
-      end
-
-      private def self.write_atomic_text(path : String, content : String) : Nil
-        dir = File.dirname(path)
-        tmp = File.join(dir, ".#{File.basename(path)}.#{Random::Secure.hex(6)}.tmp")
-        begin
-          File.write(tmp, content)
-          File.rename(tmp, path)
-        rescue ex
-          File.delete(tmp) if File.file?(tmp)
-          raise ex
-        end
       end
 
       private def self.collect_import_files(paths : Array(String)) : Array(String)

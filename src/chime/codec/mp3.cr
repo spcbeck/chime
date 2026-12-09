@@ -73,7 +73,7 @@ module Chime
       {% end %}
 
       def self.inspect(bytes : Bytes, filename : String? = nil) : AudioInfo
-        pos = skip_id3v2(bytes)
+        pos = Format.id3v2_payload_offset(bytes)
         first_pos, first = find_first_frame(bytes, pos)
 
         total_pcm_frames : Int64
@@ -142,6 +142,8 @@ module Chime
             rate_c = LibC::Long.new(0)
             channels = 0
             encoding = 0
+            prev_rate = 0
+            prev_channels = 0
             has_format = false
             pcm_bytes = IO::Memory.new
             chunk = Slice(UInt8).new(16384)
@@ -155,6 +157,12 @@ module Chime
 
               if rc == LibMpg123::NEW_FORMAT
                 LibMpg123.mpg123_getformat(mh, pointerof(rate_c), pointerof(channels), pointerof(encoding))
+                cur_rate = rate_c.to_i32
+                if has_format && (channels != prev_channels || cur_rate != prev_rate)
+                  raise FormatError.new("MP3 stream changed format mid-stream from #{prev_channels}ch/#{prev_rate}Hz to #{channels}ch/#{cur_rate}Hz")
+                end
+                prev_channels = channels
+                prev_rate = cur_rate
                 has_format = true
               elsif rc == LibMpg123::DONE || rc == LibMpg123::NEED_MORE
                 break
@@ -173,8 +181,8 @@ module Chime
             raw = pcm_bytes.to_slice
             num_floats = raw.size // 4
             samples = Slice(Float32).new(num_floats)
-            num_floats.times do |idx|
-              samples[idx] = IO::ByteFormat::LittleEndian.decode(Float32, raw[idx * 4, 4])
+            if num_floats > 0
+              raw.to_unsafe.as(Float32*).copy_to(samples.to_unsafe, num_floats)
             end
 
             AudioBuffer.new(samples, channels, sr)
@@ -186,16 +194,6 @@ module Chime
           _ = bytes
           raise FormatError.new("MP3 PCM decoding disabled via -Dwithout_mpg123")
         {% end %}
-      end
-
-      private def self.skip_id3v2(bytes : Bytes) : Int32
-        return 0 unless bytes.size >= 10 && bytes[0, 3] == "ID3".to_slice
-        size = ((bytes[6].to_i32 & 0x7F) << 21) |
-               ((bytes[7].to_i32 & 0x7F) << 14) |
-               ((bytes[8].to_i32 & 0x7F) << 7) |
-               (bytes[9].to_i32 & 0x7F)
-        footer = (bytes[5] & 0x10_u8) != 0_u8 ? 10 : 0
-        Math.min(bytes.size, 10 + size + footer)
       end
 
       private def self.find_first_frame(bytes : Bytes, start_pos : Int32) : {Int32, FrameHeader}

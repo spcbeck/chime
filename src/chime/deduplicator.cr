@@ -2,7 +2,7 @@ require "digest/sha256"
 require "json"
 
 module Chime
-  # Detects exact PCM and perceptually equivalent duplicate audio files across WAV and OGG.
+  # Detects exact PCM and perceptually equivalent duplicate audio files across supported formats.
   module Deduplicator
     BINS = 64
 
@@ -151,13 +151,19 @@ module Chime
       hdr.write_bytes(buf.frames.to_i64, IO::ByteFormat::LittleEndian)
       digest.update(hdr.to_slice)
 
-      pcm_io = IO::Memory.new(buf.samples.size * 2)
+      chunk = Bytes.new(16_384)
+      pos = 0
       buf.samples.each do |smp|
-        clamped = smp.clamp(-1.0_f32, 1.0_f32)
-        ival = (clamped * 32767.0_f32).round.clamp(-32768.0_f32, 32767.0_f32).to_i16
-        pcm_io.write_bytes(ival, IO::ByteFormat::LittleEndian)
+        if pos + 2 > chunk.size
+          digest.update(chunk[0, pos])
+          pos = 0
+        end
+        uval = Codec::PCM.quantize_i16(smp).to_u16!
+        chunk[pos] = (uval & 0xFF_u16).to_u8
+        chunk[pos + 1] = ((uval >> 8) & 0xFF_u16).to_u8
+        pos += 2
       end
-      digest.update(pcm_io.to_slice)
+      digest.update(chunk[0, pos]) if pos > 0
       digest.final.hexstring
     end
 
@@ -244,8 +250,7 @@ module Chime
       decodable = Codec::MP3.decode_supported? ? eligible : eligible.reject { |path| Format.from_extension?(path).try(&.mp3?) }
 
       candidates = Parallel.map(decodable, jobs: jobs) do |path|
-        info = Chime.inspect_file(path)
-        buf = Chime.read(path)
+        info, buf = Chime.inspect_and_read(path)
         case mode
         in Mode::ExactPCM
           ScannedFile.new(info, pcm_hash(buf), nil)

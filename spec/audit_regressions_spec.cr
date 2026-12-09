@@ -1,0 +1,138 @@
+require "./spec_helper"
+
+describe "Chime audit regressions and correctness fixes" do
+  it "uses embedded WAV smpl loop markers in Chime.analyze_file" do
+    with_temp_dir do |dir|
+      frames = 400
+      samples = Slice(Float32).new(frames, 0.0_f32)
+      samples[0] = -0.8_f32
+      samples[frames - 1] = 0.8_f32
+
+      wav_path = File.join(dir, "interior_loop.wav")
+      buf = Chime::AudioBuffer.new(samples, 1, 44100)
+      Chime.write(wav_path, buf, format: Chime::Format::WAV, loop_region: Chime::LoopRegion.new(50_i64, 250_i64))
+
+      rep = Chime.analyze_file(wav_path)
+      rep.info.loop_region.should eq(Chime::LoopRegion.new(50_i64, 250_i64))
+      rep.metrics.not_nil!.loop_seam_db.should eq(Chime::Analyzer::FLOOR_DB)
+    end
+  end
+
+  it "reads 64-bit unaligned values and multi-byte unary runs in FLAC::BitReader" do
+    # 5 leading bits (10110) + 64-bit value 0x1234_5678_9ABC_DEF0 + 3 trailing bits (101)
+    # 72 bits total = 9 bytes
+    # Packed bits: 10110_00010010_00110100_01010110_01111000_10011010_10111100_11011110_11110000_101
+    # Byte 0: 10110_000 = 0xB0
+    # Byte 1: 10010_001 = 0x91
+    # Byte 2: 10100_010 = 0xA2
+    # Byte 3: 10110_011 = 0xB3
+    # Byte 4: 11000_100 = 0xC4
+    # Byte 5: 11010_101 = 0xD5
+    # Byte 6: 11100_110 = 0xE6
+    # Byte 7: 11110_111 = 0xF7
+    # Byte 8: 10000_101 = 0x85
+    raw = Bytes[0xB0_u8, 0x91_u8, 0xA2_u8, 0xB3_u8, 0xC4_u8, 0xD5_u8, 0xE6_u8, 0xF7_u8, 0x85_u8]
+    reader = Chime::Codec::FLAC::BitReader.new(raw)
+    reader.read_bits(5).should eq(0b10110_u32)
+    reader.read_bits_u64(64).should eq(0x1234_5678_9ABC_DEF0_u64)
+    reader.read_bits(3).should eq(0b101_u32)
+
+    # Unary zero runs across partial bit buffer + full 0x00 bytes + bit continuation
+    # First byte 0xC0 = 11_000000 (unary=0, unary=0, then 6 zero bits)
+    # Byte 1: 0x00 (8 zeros)
+    # Byte 2: 0x00 (8 zeros)
+    # Byte 3: 0001_0010 (3 zeros, then '1', then '0010')
+    # Expected 3rd unary result: 6 + 8 + 8 + 3 = 25, remaining 4 bits = 0b0010 (read_unary_zeros -> 2)
+    unary_bytes = Bytes[0xC0_u8, 0x00_u8, 0x00_u8, 0x12_u8]
+    u_reader = Chime::Codec::FLAC::BitReader.new(unary_bytes)
+    u_reader.read_unary_zeros.should eq(0)
+    u_reader.read_unary_zeros.should eq(0)
+    u_reader.read_unary_zeros.should eq(25)
+    u_reader.read_unary_zeros.should eq(2)
+    u_reader.read_bits(1).should eq(0_u32)
+  end
+
+  it "round-trips deterministic 24-bit dithered WAV and AIFF" do
+    buf = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 2, frequency: 440.0, amplitude: 0.4_f32)
+
+    wav1 = Chime.encode(buf, format: Chime::Format::WAV, bit_depth: 24, dither: true)
+    wav2 = Chime.encode(buf, format: Chime::Format::WAV, bit_depth: 24, dither: true)
+    wav1.should eq(wav2)
+    Chime.decode(wav1).sample(100, 1).should be_close(buf.sample(100, 1), 1e-4_f32)
+
+    aiff1 = Chime.encode(buf, format: Chime::Format::AIFF, bit_depth: 24, dither: true)
+    aiff2 = Chime.encode(buf, format: Chime::Format::AIFF, bit_depth: 24, dither: true)
+    aiff1.should eq(aiff2)
+    Chime.decode(aiff1).sample(100, 1).should be_close(buf.sample(100, 1), 1e-4_f32)
+  end
+
+  it "rejects overflowing WAV and AIFF header sample counts with FormatError" do
+    # AIFF with 2 channels and 0x7FFF_FFFF frames (exceeds Int32::MAX total samples)
+    aiff = IO::Memory.new
+    aiff.write("FORM".to_slice)
+    aiff.write_bytes(42_u32, IO::ByteFormat::BigEndian)
+    aiff.write("AIFF".to_slice)
+    aiff.write("COMM".to_slice)
+    aiff.write_bytes(18_u32, IO::ByteFormat::BigEndian)
+    aiff.write_bytes(2_i16, IO::ByteFormat::BigEndian)
+    aiff.write_bytes(0x7FFF_FFFF_u32, IO::ByteFormat::BigEndian)
+    aiff.write_bytes(16_i16, IO::ByteFormat::BigEndian)
+    aiff.write(Bytes[0x40_u8, 0x0E_u8, 0xAC_u8, 0x44_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8])
+    aiff.write("SSND".to_slice)
+    aiff.write_bytes(8_u32, IO::ByteFormat::BigEndian)
+    aiff.write_bytes(0_u32, IO::ByteFormat::BigEndian)
+    aiff.write_bytes(0_u32, IO::ByteFormat::BigEndian)
+
+    # AIFF clamped to available SSND bytes won't allocate 4GB; test checked_sample_count directly as well
+    Chime.decode(aiff.to_slice).frames.should eq(0)
+    expect_raises(Chime::FormatError) do
+      Chime::Codec::PCM.checked_sample_count(2_000_000_000_i64, 2, "WAV")
+    end
+  end
+
+  it "reports corrupt backing audio cleanly in Godot::ImportEnforcer without aborting" do
+    with_temp_dir do |dir|
+      good_wav = File.join(dir, "good.wav")
+      bad_wav = File.join(dir, "bad.wav")
+
+      Chime.write(good_wav, Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 1, frequency: 440.0, amplitude: 0.3_f32), format: Chime::Format::WAV)
+      File.write("#{good_wav}.import", "[remap]\nimporter=\"wav\"\n\n[params]\nedit/loop_mode=1\n")
+
+      File.write(bad_wav, "NOT_VALID_AUDIO")
+      File.write("#{bad_wav}.import", "[remap]\nimporter=\"wav\"\n\n[params]\nedit/loop_mode=0\n")
+
+      rep = Chime::Godot::ImportEnforcer.run([dir], Chime::Godot::ImportEnforcer::Options.new(jobs: 2))
+      rep.passed?.should be_false
+      rep.error_files.should eq(1)
+      rep.error_paths.should eq(["#{bad_wav}.import"])
+      rep.modified_files.should eq(1)
+      File.read("#{good_wav}.import").should contain("edit/loop_mode=0")
+    end
+  end
+
+  it "preserves sine waveform fidelity with LUT-accelerated Resample" do
+    src = Chime::AudioBuffer.sine(frames: 48000, sample_rate: 48000, channels: 2, frequency: 1000.0, amplitude: 0.5_f32)
+    dst = Chime::Transforms::Resample.call(src, 44100)
+    dst.frames.should eq(44100)
+    # Check interior samples against analytical 1 kHz sine at 44.1 kHz
+    max_err = 0.0
+    (100...44000).each do |idx|
+      expected = Math.sin(Math::TAU * 1000.0 * idx.to_f64 / 44100.0) * 0.5
+      err = (dst.sample(idx, 1).to_f64 - expected).abs
+      max_err = err if err > max_err
+    end
+    max_err.should be < 0.002
+  end
+
+  it "validates negative durations and non-positive highpass_hz in Manifest.load" do
+    with_temp_dir do |dir|
+      bad_hp = File.join(dir, "bad_hp.yml")
+      File.write(bad_hp, "version: 1\ndefaults:\n  highpass_hz: 0.0\nsets: []\n")
+      expect_raises(Chime::ValidationError, /highpass_hz/) { Chime::Manifest.load(bad_hp) }
+
+      bad_fade = File.join(dir, "bad_fade.yml")
+      File.write(bad_fade, "version: 1\ndefaults:\n  fade_in_ms: -5.0\nsets: []\n")
+      expect_raises(Chime::ValidationError, /fade_in_ms/) { Chime::Manifest.load(bad_fade) }
+    end
+  end
+end

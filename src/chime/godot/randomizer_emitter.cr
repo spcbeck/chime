@@ -135,14 +135,7 @@ module Chime
         options : Options = Options.new,
       ) : Nil
         content = emit(stream_paths, res_root, options)
-        dir = File.dirname(output_path)
-        Chime.mkdir_p(dir) unless dir.empty? || dir == "."
-        tmp = File.join(dir, ".#{File.basename(output_path)}.#{Process.pid}.#{Fiber.current.object_id}.tmp")
-        File.write(tmp, content)
-        File.rename(tmp, output_path)
-      rescue ex
-        File.delete?(tmp) if tmp
-        raise ex
+        Chime.write_atomic_text(output_path, content)
       end
 
       def self.emit_for_directory(

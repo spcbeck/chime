@@ -3,6 +3,10 @@ module Chime
     # Pure-Crystal RIFF/WAVE decoder, encoder, and header-only inspector.
     # Supports PCM (8/16/24/32-bit), IEEE Float32, and WAVE_FORMAT_EXTENSIBLE (0xFFFE).
     module WAV
+      private FMT_ID  = "fmt ".to_slice
+      private DATA_ID = "data".to_slice
+      private SMPL_ID = "smpl".to_slice
+
       private record FmtChunk,
         format_tag : UInt16,
         channels : Int32,
@@ -19,7 +23,7 @@ module Chime
         duration_sec = fmt.sample_rate > 0 ? (frames.to_f64 / fmt.sample_rate.to_f64) : 0.0
         decoded_ram_bytes = frames * fmt.channels.to_i64 * bytes_per_sample.to_i64
         bitrate_bps = fmt.byte_rate.to_i64 * 8_i64
-        loop_region = clamp_loop_region(raw_loop, frames)
+        loop_region = raw_loop.try(&.clamp(frames))
 
         AudioInfo.new(
           format: Format::WAV,
@@ -45,27 +49,26 @@ module Chime
 
         avail = Math.min(data_size, bytes.size - data_offset)
         frames = avail // frame_bytes
-        samples = Slice(Float32).new(frames * fmt.channels)
+        total = PCM.checked_sample_count(frames.to_i64, fmt.channels, "WAV")
+        samples = Slice(Float32).new(total)
         data = bytes[data_offset, frames * frame_bytes]
 
         case {fmt.format_tag, fmt.bits_per_sample}
         when {1_u16, 8}
-          total = frames * fmt.channels
           i = 0
           while i < total
             samples[i] = (data[i].to_i32 - 128).to_f32 / 128.0_f32
             i += 1
           end
         when {1_u16, 16}
-          total = frames * fmt.channels
           i = 0
           while i < total
-            val = IO::ByteFormat::LittleEndian.decode(Int16, data[i * 2, 2])
+            off = i * 2
+            val = (data[off].to_u16 | (data[off + 1].to_u16 << 8)).to_i16!
             samples[i] = val.to_f32 / 32768.0_f32
             i += 1
           end
         when {1_u16, 24}
-          total = frames * fmt.channels
           i = 0
           while i < total
             off = i * 3
@@ -75,22 +78,21 @@ module Chime
             i += 1
           end
         when {1_u16, 32}
-          total = frames * fmt.channels
           i = 0
           while i < total
-            val = IO::ByteFormat::LittleEndian.decode(Int32, data[i * 4, 4])
+            off = i * 4
+            raw = data[off].to_u32 | (data[off + 1].to_u32 << 8) | (data[off + 2].to_u32 << 16) | (data[off + 3].to_u32 << 24)
+            val = raw.to_i32!
             samples[i] = (val.to_f64 / 2147483648.0).to_f32
             i += 1
           end
         when {3_u16, 32}
-          total = frames * fmt.channels
           i = 0
           while i < total
             samples[i] = IO::ByteFormat::LittleEndian.decode(Float32, data[i * 4, 4])
             i += 1
           end
         when {3_u16, 64}
-          total = frames * fmt.channels
           i = 0
           while i < total
             samples[i] = IO::ByteFormat::LittleEndian.decode(Float64, data[i * 8, 8]).to_f32
@@ -151,55 +153,20 @@ module Chime
         io.write("data".to_slice)
         io.write_bytes(data_bytes, IO::ByteFormat::LittleEndian)
 
-        samples = buffer.samples
-        case bit_depth
-        when 16
-          if dither
-            rng_state = ((buffer.channels.to_u64 << 48) ^ (buffer.sample_rate.to_u64 << 16) ^ buffer.frames.to_u64) | 0x9E37_79B9_7F4A_7C15_u64
-            samples.each do |smp|
-              clamped = smp.clamp(-1.0_f32, 1.0_f32)
-              u1, rng_state = next_unit_float(rng_state)
-              u2, rng_state = next_unit_float(rng_state)
-              tpdf = u1 - u2
-              ival = (clamped * 32767.0_f32 + tpdf).round.clamp(-32768.0_f32, 32767.0_f32).to_i16
-              io.write_bytes(ival, IO::ByteFormat::LittleEndian)
-            end
-          else
-            samples.each do |smp|
-              clamped = smp.clamp(-1.0_f32, 1.0_f32)
-              ival = (clamped * 32767.0_f32).round.clamp(-32768.0_f32, 32767.0_f32).to_i16
-              io.write_bytes(ival, IO::ByteFormat::LittleEndian)
-            end
-          end
-        when 24
-          samples.each do |smp|
-            clamped = smp.clamp(-1.0_f32, 1.0_f32)
-            ival = (clamped * 8388607.0_f32).round.clamp(-8388608.0_f32, 8388607.0_f32).to_i32
-            io.write_byte((ival & 0xFF).to_u8)
-            io.write_byte(((ival >> 8) & 0xFF).to_u8)
-            io.write_byte(((ival >> 16) & 0xFF).to_u8)
-          end
-        when 32
-          samples.each do |smp|
-            io.write_bytes(smp, IO::ByteFormat::LittleEndian)
-          end
-        end
+        PCM.write_samples(
+          buffer.samples,
+          io,
+          bit_depth: bit_depth,
+          little_endian: true,
+          dither: dither,
+          float_32: bit_depth == 32,
+          seed: PCM.tpdf_seed(buffer)
+        )
 
         if lr = loop_region
           io.write_byte(0_u8) if pad_byte == 1_i64
           write_smpl_chunk(io, buffer, lr)
         end
-      end
-
-      private def self.next_unit_float(state : UInt64) : {Float32, UInt64}
-        x = state
-        x ^= x << 13
-        x ^= x >> 7
-        x ^= x << 17
-        x = 0x9E37_79B9_7F4A_7C15_u64 if x == 0_u64
-        # Map top 24 bits to [0.0, 1.0)
-        unit = ((x >> 40).to_f32) / 16777216.0_f32
-        {unit, x}
       end
 
       private def self.write_smpl_chunk(io : IO, buffer : AudioBuffer, lr : LoopRegion) : Nil
@@ -229,14 +196,6 @@ module Chime
         io.write_bytes(0_u32, IO::ByteFormat::LittleEndian) # dwPlayCount (infinite)
       end
 
-      private def self.clamp_loop_region(raw : LoopRegion?, frames : Int64) : LoopRegion?
-        return unless lr = raw
-        start_f = Math.min(lr.start_frame, frames)
-        end_f = Math.min(lr.end_frame, frames)
-        return if end_f < start_f
-        LoopRegion.new(start_f, end_f)
-      end
-
       private def self.parse_headers(bytes : Bytes) : {FmtChunk, Int32, LoopRegion?}
         fmt, _, data_size, loop_region = parse_headers_with_offset(bytes)
         {fmt, data_size, loop_region}
@@ -255,13 +214,13 @@ module Chime
 
         pos = 12
         while pos + 8 <= bytes.size
-          chunk_id = String.new(bytes[pos, 4])
+          chunk_id = bytes[pos, 4]
           chunk_size = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 4, 4]).to_i64
           pos += 8
           break if chunk_size < 0 || chunk_size > Int32::MAX.to_i64 || pos.to_i64 + chunk_size > bytes.size.to_i64
 
           case chunk_id
-          when "fmt "
+          when FMT_ID
             raise FormatError.new("Truncated WAV fmt chunk") if chunk_size < 16
             raw_tag = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[pos, 2])
             channels = IO::ByteFormat::LittleEndian.decode(UInt16, bytes[pos + 2, 2]).to_i32
@@ -278,10 +237,10 @@ module Chime
 
             raise FormatError.new("Invalid WAV channels (#{channels}) or sample_rate (#{sample_rate})") if channels <= 0 || sample_rate <= 0
             fmt = FmtChunk.new(eff_tag, channels, sample_rate, byte_rate, block_align, bits)
-          when "data"
+          when DATA_ID
             data_offset = pos
             data_size = chunk_size.to_i32
-          when "smpl"
+          when SMPL_ID
             if chunk_size >= 60
               num_loops = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[pos + 28, 4])
               if num_loops >= 1_u32

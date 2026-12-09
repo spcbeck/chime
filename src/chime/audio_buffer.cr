@@ -17,6 +17,10 @@ module Chime
 
     def self.zeros(frames : Int32, channels : Int32, sample_rate : Int32) : AudioBuffer
       raise ValidationError.new("frames must be >= 0 (got #{frames})") if frames < 0
+      raise ValidationError.new("channels must be >= 1 (got #{channels})") if channels < 1
+      if frames.to_i64 * channels.to_i64 > Int32::MAX.to_i64
+        raise ValidationError.new("buffer sample count exceeds Int32::MAX (frames=#{frames}, channels=#{channels})")
+      end
       new(Slice(Float32).new(frames * channels, 0.0_f32), channels, sample_rate)
     end
 

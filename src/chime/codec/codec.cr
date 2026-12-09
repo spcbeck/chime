@@ -1,4 +1,5 @@
 require "./format"
+require "./pcm"
 require "./wav"
 require "./vorbis"
 require "./aiff"

@@ -94,6 +94,21 @@ module Chime
         if rp = random_pitch
           raise ValidationError.new("#{context}: random_pitch must be >= 1.0 (got #{rp})") if rp < 1.0
         end
+        if hz = highpass_hz
+          raise ValidationError.new("#{context}: highpass_hz must be > 0 (got #{hz})") if hz <= 0.0
+        end
+        [
+          {"trim_pad_ms", trim_pad_ms},
+          {"trim_fade_ms", trim_fade_ms},
+          {"fade_in_ms", fade_in_ms},
+          {"fade_out_ms", fade_out_ms},
+          {"loop_crossfade_ms", loop_crossfade_ms},
+          {"auto_loop_crossfade_ms", auto_loop_crossfade_ms},
+        ].each do |(field_name, val)|
+          if num = val
+            raise ValidationError.new("#{context}: #{field_name} must be >= 0 (got #{num})") if num < 0.0
+          end
+        end
       end
     end
 

@@ -1,5 +1,4 @@
 require "json"
-require "random/secure"
 
 module Chime
   struct CookOptions
@@ -136,11 +135,8 @@ module Chime
 
     def self.cook_file(input_path : String, output_path : String, options : CookOptions = CookOptions.new) : CookResult
       warnings = [] of String
-      src_info = Chime.inspect_file(input_path)
-      buf = Chime.read(input_path)
-      stem = File.basename(input_path, File.extname(input_path)).downcase
-      out_stem = File.basename(output_path, File.extname(output_path)).downcase
-      is_loop = stem.ends_with?("_loop") || out_stem.ends_with?("_loop") || !src_info.loop_region.nil?
+      src_info, buf = Chime.inspect_and_read(input_path)
+      is_loop = Chime.loop_asset?(input_path, src_info) || Chime.loop_asset?(output_path)
 
       if buf.frames == 0
         warnings << "Input audio '#{input_path}' has 0 frames"
@@ -159,30 +155,30 @@ module Chime
                    e_f >= s_f ? LoopRegion.new(s_f, e_f) : nil
                  end
 
-      write_atomic(output_path, cooked, options, loop_region: out_loop)
+      encoded_bytes = encode_in_memory(cooked, options, out_loop)
       metrics = if options.verify_encoded?
-                  encoded_buf = Chime.read(output_path)
+                  encoded_buf = Codec.decode(encoded_bytes, format: options.format, filename: output_path)
+                  if (ceil = options.ceiling_db) && options.format.ogg? && options.auto_headroom?
+                    backoff_db = 0.0
+                    2.times do
+                      peak_db, tp_db, clips = Analyzer.measure_peak_stats(encoded_buf, compute_true_peak: options.true_peak_limit?)
+                      break unless peak_stats_exceed_ceiling?(peak_db, tp_db, clips, ceil, options.true_peak_limit?)
+                      measured_peak = options.true_peak_limit? ? Math.max(peak_db, tp_db) : peak_db
+                      overshoot = Math.max(0.0, measured_peak - ceil)
+                      step = overshoot > 0.0 ? (overshoot + 0.15) : 0.2
+                      backoff_db = Math.min(3.0, backoff_db + step)
+                      adjusted = Transforms::Normalize.limit(
+                        cooked,
+                        ceiling_dbfs: ceil - backoff_db,
+                        true_peak: options.true_peak_limit?
+                      )
+                      encoded_bytes = encode_in_memory(adjusted, options, out_loop)
+                      encoded_buf = Codec.decode(encoded_bytes, format: options.format, filename: output_path)
+                    end
+                  end
+
                   analyzed = Analyzer.analyze(encoded_buf, loop_region: out_loop)
                   if ceil = options.ceiling_db
-                    if options.format.ogg? && options.auto_headroom?
-                      backoff_db = 0.0
-                      2.times do
-                        break unless encoded_exceeds_ceiling?(analyzed, ceil, options.true_peak_limit?)
-                        measured_peak = options.true_peak_limit? ? Math.max(analyzed.peak_dbfs, analyzed.true_peak_dbtp) : analyzed.peak_dbfs
-                        overshoot = Math.max(0.0, measured_peak - ceil)
-                        step = overshoot > 0.0 ? (overshoot + 0.15) : 0.2
-                        backoff_db = Math.min(3.0, backoff_db + step)
-                        adjusted = Transforms::Normalize.limit(
-                          cooked,
-                          ceiling_dbfs: ceil - backoff_db,
-                          true_peak: options.true_peak_limit?
-                        )
-                        write_atomic(output_path, adjusted, options, loop_region: out_loop)
-                        encoded_buf = Chime.read(output_path)
-                        analyzed = Analyzer.analyze(encoded_buf, loop_region: out_loop)
-                      end
-                    end
-
                     if analyzed.peak_dbfs > ceil + 0.1
                       warnings << "Encoded #{options.format.label.upcase} peak (#{analyzed.peak_dbfs.round(2)} dBFS) exceeded ceiling (#{ceil.round(2)} dBFS)"
                     end
@@ -197,7 +193,9 @@ module Chime
                 else
                   Analyzer.analyze(cooked, loop_region: out_loop)
                 end
-      info = Chime.inspect_file(output_path)
+
+      Chime.write_atomic_bytes(output_path, encoded_bytes)
+      info = Codec.inspect(encoded_bytes, filename: output_path, format: options.format)
 
       CookResult.new(
         input_path: input_path,
@@ -234,42 +232,31 @@ module Chime
       end
     end
 
-    private def self.encoded_exceeds_ceiling?(
-      analyzed : SignalMetrics,
-      ceil : Float64,
-      check_true_peak : Bool,
-    ) : Bool
-      analyzed.peak_dbfs > ceil + 0.1 ||
-        (check_true_peak && analyzed.true_peak_dbtp > ceil + 0.1) ||
-        analyzed.clipping_samples > 0
-    end
-
-    private def self.write_atomic(
-      output_path : String,
+    private def self.encode_in_memory(
       buffer : AudioBuffer,
       options : CookOptions,
       loop_region : LoopRegion? = nil,
-    ) : Nil
-      dir = File.dirname(output_path)
-      Chime.mkdir_p(dir) unless dir.empty? || dir == "."
-      tmp = File.join(dir, ".#{File.basename(output_path)}.#{Random::Secure.hex(6)}.tmp")
-      begin
-        File.open(tmp, "wb") do |io|
-          Codec.encode(
-            buffer,
-            io,
-            format: options.format,
-            quality: options.quality,
-            bit_depth: options.bit_depth,
-            dither: options.dither?,
-            loop_region: loop_region
-          )
-        end
-        File.rename(tmp, output_path)
-      rescue ex
-        File.delete(tmp) if File.file?(tmp)
-        raise ex
-      end
+    ) : Bytes
+      Codec.encode(
+        buffer,
+        format: options.format,
+        quality: options.quality,
+        bit_depth: options.bit_depth,
+        dither: options.dither?,
+        loop_region: loop_region
+      )
+    end
+
+    private def self.peak_stats_exceed_ceiling?(
+      peak_dbfs : Float64,
+      true_peak_dbtp : Float64,
+      clipping_samples : Int64,
+      ceil : Float64,
+      check_true_peak : Bool,
+    ) : Bool
+      peak_dbfs > ceil + 0.1 ||
+        (check_true_peak && true_peak_dbtp > ceil + 0.1) ||
+        clipping_samples > 0
     end
   end
 end
