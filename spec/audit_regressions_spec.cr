@@ -135,4 +135,50 @@ describe "Chime audit regressions and correctness fixes" do
       expect_raises(Chime::ValidationError, /fade_in_ms/) { Chime::Manifest.load(bad_fade) }
     end
   end
+
+  it "applies preset trim_silence and ceiling_db in Cooker.cook_buffer_to_file" do
+    with_temp_dir do |dir|
+      silent = Chime::AudioBuffer.new(Slice(Float32).new(4410, 0.0_f32), 1, 44100)
+      custom = {
+        "trim_quiet" => Chime::PresetConfig.new(trim_silence: true, ceiling_db: -3.0),
+      }
+      out_wav = File.join(dir, "trimmed.wav")
+      opts = Chime::CookOptions.new(format: Chime::Format::WAV, preset: "trim_quiet")
+      res = Chime::Cooker.cook_buffer_to_file(silent, out_wav, opts, custom_presets: custom)
+      res.warnings.any?(&.includes?("Silence trimming removed all frames")).should be_true
+    end
+  end
+
+  it "rejects stem collisions in Cooker.cook_directory" do
+    with_temp_dir do |dir|
+      in_dir = File.join(dir, "in")
+      out_dir = File.join(dir, "out")
+      Dir.mkdir_p(in_dir)
+      buf = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 1, frequency: 440.0, amplitude: 0.3_f32)
+      Chime.write(File.join(in_dir, "hit.wav"), buf, format: Chime::Format::WAV)
+      Chime.write(File.join(in_dir, "hit.ogg"), buf, format: Chime::Format::OGG)
+
+      expect_raises(Chime::ValidationError, /collision/i) do
+        Chime::Cooker.cook_directory(in_dir, out_dir, Chime::CookOptions.new(format: Chime::Format::OGG))
+      end
+    end
+  end
+
+  it "returns 0.0 ZCR similarity for zero-vs-nonzero vectors and does not classify anti-phase stereo as silent" do
+    sig_zero_zcr = Chime::Deduplicator::AcousticSignature.new(1.0, false, [1.0], [0.0], 100.0, "a")
+    sig_nonzero_zcr = Chime::Deduplicator::AcousticSignature.new(1.0, false, [1.0], [1.0], 100.0, "b")
+    # rms_sim = 1.0, zcr_sim = 0.0, pitch_ratio = 1.0 => 0.5 + 0.0 + 0.25 = 0.75 (not 1.0)
+    sig_zero_zcr.similarity(sig_nonzero_zcr).should be_close(0.75, 1e-6)
+    sig_zero_zcr.similarity(sig_zero_zcr).should be_close(1.0, 1e-6)
+
+    frames = 4410
+    samples = Slice(Float32).new(frames * 2) do |i|
+      frame = i // 2
+      v = Math.sin(Math::TAU * 440.0 * frame.to_f64 / 44100.0).to_f32 * 0.5_f32
+      i.even? ? v : -v
+    end
+    anti = Chime::AudioBuffer.new(samples, 2, 44100)
+    sig = Chime::Deduplicator.acoustic_signature(anti)
+    sig.silent?.should be_false
+  end
 end

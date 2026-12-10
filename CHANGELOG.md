@@ -4,6 +4,12 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-09
+
+### Fixed
+* **Parallel pool & output safety (`Chime::Parallel` / `Chime::Cooker`):** Replaced the sequential `@@active_pool` fallback with mutex-guarded `@@pool` reuse for `-Dexecution_context`, resolved `--preset` options before cooking to file in `cook_buffer_to_file`, and rejected colliding destination paths before parallel cooking.
+* **Deduplicator edge cases (`Chime::Deduplicator`):** Returned `0.0` when only one acoustic vector has zero norm and handled anti-phase stereo cancellation (`L = -R`) cleanly in `acoustic_signature`.
+
 ## [0.5.0] - 2026-12-09
 
 ### Added

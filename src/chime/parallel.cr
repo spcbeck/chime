@@ -1,17 +1,19 @@
 module Chime
   module Parallel
     MAX_DEFAULT_JOBS = 12
-    @@active_pool = Atomic(Int32).new(0)
     {% if flag?(:execution_context) %}
       @@pool : Fiber::ExecutionContext::Parallel? = nil
+      @@pool_mutex = Mutex.new
 
       private def self.acquire_pool(worker_count : Int32) : Fiber::ExecutionContext::Parallel
-        if pool = @@pool
-          pool.resize(worker_count) if pool.capacity < worker_count
-          pool
-        else
-          Fiber::ExecutionContext::Parallel.new("chime-workers", maximum: worker_count).tap do |pool|
-            @@pool = pool
+        @@pool_mutex.synchronize do
+          if pool = @@pool
+            pool.resize(worker_count) if pool.capacity < worker_count
+            pool
+          else
+            Fiber::ExecutionContext::Parallel.new("chime-workers", maximum: worker_count).tap do |pool|
+              @@pool = pool
+            end
           end
         end
       end
@@ -34,38 +36,34 @@ module Chime
 
       worker_count = {jobs, items.size}.min
       {% if flag?(:execution_context) %}
-        if worker_count > 1 && @@active_pool.compare_and_set(0, 1)[1]
-          begin
-            ctx = acquire_pool(worker_count)
-            results = Array(Box(R)?).new(items.size, nil)
-            errors = Array(Exception?).new(items.size, nil)
-            next_idx = Atomic(Int32).new(0)
-            done = Channel(Nil).new(worker_count)
+        if worker_count > 1
+          ctx = acquire_pool(worker_count)
+          results = Array(Box(R)?).new(items.size, nil)
+          errors = Array(Exception?).new(items.size, nil)
+          next_idx = Atomic(Int32).new(0)
+          done = Channel(Nil).new(worker_count)
 
-            worker_count.times do
-              ctx.spawn do
-                begin
-                  loop do
-                    idx = next_idx.add(1)
-                    break if idx >= items.size
-                    begin
-                      results[idx] = Box(R).new(block.call(items[idx]))
-                    rescue ex : Exception
-                      errors[idx] = ex
-                    end
+          worker_count.times do
+            ctx.spawn do
+              begin
+                loop do
+                  idx = next_idx.add(1)
+                  break if idx >= items.size
+                  begin
+                    results[idx] = Box(R).new(block.call(items[idx]))
+                  rescue ex : Exception
+                    errors[idx] = ex
                   end
-                ensure
-                  done.send(nil)
                 end
+              ensure
+                done.send(nil)
               end
             end
-
-            worker_count.times { done.receive }
-            errors.each { |err| raise err if err }
-            return results.map { |box| box ? box.value : raise Error.new("Missing parallel worker result") }
-          ensure
-            @@active_pool.set(0)
           end
+
+          worker_count.times { done.receive }
+          errors.each { |err| raise err if err }
+          return results.map { |box| box ? box.value : raise Error.new("Missing parallel worker result") }
         end
       {% end %}
 

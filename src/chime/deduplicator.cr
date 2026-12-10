@@ -170,6 +170,11 @@ module Chime
     def self.acoustic_signature(buffer : AudioBuffer) : AcousticSignature
       mono = Transforms::Channels.to_mono(buffer)
       trimmed = Transforms::Trim.trim_silence(mono, threshold_db: -50.0, pad_ms: 0.0, fade_ms: 0.0)
+      if (trimmed.frames < 2 || trimmed.duration <= 0.0) && buffer.channels > 1 && buffer.samples.any? { |smp| smp.abs > 1e-6_f32 }
+        fallback_samples = Slice(Float32).new(buffer.frames) { |frame_idx| buffer.samples[frame_idx * buffer.channels] }
+        fallback_mono = AudioBuffer.new(fallback_samples, 1, buffer.sample_rate)
+        trimmed = Transforms::Trim.trim_silence(fallback_mono, threshold_db: -50.0, pad_ms: 0.0, fade_ms: 0.0)
+      end
       frames = trimmed.frames
       if frames < 2 || trimmed.duration <= 0.0
         zeros = Array(Float64).new(BINS, 0.0)
@@ -293,8 +298,9 @@ module Chime
         norm_b += vb * vb
         i += 1
       end
+      return 1.0 if norm_a <= 1e-12 && norm_b <= 1e-12
+      return 0.0 if norm_a <= 1e-12 || norm_b <= 1e-12
       denom = Math.sqrt(norm_a * norm_b)
-      return 1.0 if denom <= 1e-12
       (dot / denom).clamp(0.0, 1.0)
     end
 

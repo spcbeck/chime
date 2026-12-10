@@ -292,7 +292,9 @@ module Chime
       src_loop_region : LoopRegion? = nil,
       src_frames : Int64? = nil,
       is_loop : Bool? = nil,
+      custom_presets : Hash(String, PresetConfig)? = nil,
     ) : CookResult
+      opts = options.preset ? resolve_preset_options(options, custom_presets: custom_presets) : options
       warnings = [] of String
       loop_flag = is_loop.nil? ? Chime.loop_asset?(output_path) : is_loop
 
@@ -300,57 +302,57 @@ module Chime
         warnings << "Input audio '#{input_label}' has 0 frames"
       end
 
-      cooked = cook_buffer(buffer, options, is_loop: loop_flag)
-      if options.trim_silence? && cooked.frames == 0 && buffer.frames > 0
+      cooked = cook_buffer(buffer, opts, is_loop: loop_flag)
+      if opts.trim_silence? && cooked.frames == 0 && buffer.frames > 0
         warnings << "Silence trimming removed all frames from '#{input_label}'"
       end
 
-      xfade_ms = options.loop_crossfade_ms || (loop_flag ? options.auto_loop_crossfade_ms : nil)
+      xfade_ms = opts.loop_crossfade_ms || (loop_flag ? opts.auto_loop_crossfade_ms : nil)
       orig_frames = src_frames || buffer.frames.to_i64
-      out_loop = if options.preserve_loop_markers? && (src_lr = src_loop_region) && !options.trim_silence? && (xfade_ms.nil? || xfade_ms <= 0.0)
+      out_loop = if opts.preserve_loop_markers? && (src_lr = src_loop_region) && !opts.trim_silence? && (xfade_ms.nil? || xfade_ms <= 0.0)
                    scale = orig_frames > 0 ? (cooked.frames.to_f64 / orig_frames.to_f64) : 1.0
                    s_f = Math.min(cooked.frames.to_i64, (src_lr.start_frame.to_f64 * scale).round.to_i64)
                    e_f = Math.min(cooked.frames.to_i64, (src_lr.end_frame.to_f64 * scale).round.to_i64)
                    e_f >= s_f ? LoopRegion.new(s_f, e_f) : nil
                  end
 
-      encoded_bytes = encode_in_memory(cooked, options, out_loop)
-      metrics = if options.verify_encoded?
-                  if options.format.mp3? && !Codec::MP3.decode_supported?
+      encoded_bytes = encode_in_memory(cooked, opts, out_loop)
+      metrics = if opts.verify_encoded?
+                  if opts.format.mp3? && !Codec::MP3.decode_supported?
                     warnings << "Skipping post-encode MP3 verification (chime built with -Dwithout_mpg123)"
                     Analyzer.analyze(cooked, loop_region: out_loop)
                   else
-                    encoded_buf = Codec.decode(encoded_bytes, format: options.format, filename: output_path)
-                    if (ceil = options.ceiling_db) && options.format.lossy? && options.auto_headroom?
+                    encoded_buf = Codec.decode(encoded_bytes, format: opts.format, filename: output_path)
+                    if (ceil = opts.ceiling_db) && opts.format.lossy? && opts.auto_headroom?
                       backoff_db = 0.0
                       2.times do
-                        peak_db, tp_db, clips = Analyzer.measure_peak_stats(encoded_buf, compute_true_peak: options.true_peak_limit?)
-                        break unless peak_stats_exceed_ceiling?(peak_db, tp_db, clips, ceil, options.true_peak_limit?)
-                        measured_peak = options.true_peak_limit? ? Math.max(peak_db, tp_db) : peak_db
+                        peak_db, tp_db, clips = Analyzer.measure_peak_stats(encoded_buf, compute_true_peak: opts.true_peak_limit?)
+                        break unless peak_stats_exceed_ceiling?(peak_db, tp_db, clips, ceil, opts.true_peak_limit?)
+                        measured_peak = opts.true_peak_limit? ? Math.max(peak_db, tp_db) : peak_db
                         overshoot = Math.max(0.0, measured_peak - ceil)
                         step = overshoot > 0.0 ? (overshoot + 0.15) : 0.2
                         backoff_db = Math.min(3.0, backoff_db + step)
                         adjusted = Transforms::Normalize.limit(
                           cooked,
                           ceiling_dbfs: ceil - backoff_db,
-                          true_peak: options.true_peak_limit?,
-                          loop_preroll_ms: options.loop_preroll_ms
+                          true_peak: opts.true_peak_limit?,
+                          loop_preroll_ms: opts.loop_preroll_ms
                         )
-                        encoded_bytes = encode_in_memory(adjusted, options, out_loop)
-                        encoded_buf = Codec.decode(encoded_bytes, format: options.format, filename: output_path)
+                        encoded_bytes = encode_in_memory(adjusted, opts, out_loop)
+                        encoded_buf = Codec.decode(encoded_bytes, format: opts.format, filename: output_path)
                       end
                     end
 
                     analyzed = Analyzer.analyze(encoded_buf, loop_region: out_loop)
-                    if ceil = options.ceiling_db
+                    if ceil = opts.ceiling_db
                       if analyzed.peak_dbfs > ceil + 0.1
-                        warnings << "Encoded #{options.format.label.upcase} peak (#{analyzed.peak_dbfs.round(2)} dBFS) exceeded ceiling (#{ceil.round(2)} dBFS)"
+                        warnings << "Encoded #{opts.format.label.upcase} peak (#{analyzed.peak_dbfs.round(2)} dBFS) exceeded ceiling (#{ceil.round(2)} dBFS)"
                       end
-                      if options.true_peak_limit? && analyzed.true_peak_dbtp > ceil + 0.1
-                        warnings << "Encoded #{options.format.label.upcase} true peak (#{analyzed.true_peak_dbtp.round(2)} dBTP) exceeded ceiling (#{ceil.round(2)} dBTP)"
+                      if opts.true_peak_limit? && analyzed.true_peak_dbtp > ceil + 0.1
+                        warnings << "Encoded #{opts.format.label.upcase} true peak (#{analyzed.true_peak_dbtp.round(2)} dBTP) exceeded ceiling (#{ceil.round(2)} dBTP)"
                       end
                       if analyzed.clipping_samples > 0
-                        warnings << "Encoded #{options.format.label.upcase} contains #{analyzed.clipping_samples} clipping sample(s)"
+                        warnings << "Encoded #{opts.format.label.upcase} contains #{analyzed.clipping_samples} clipping sample(s)"
                       end
                     end
                     analyzed
@@ -360,7 +362,7 @@ module Chime
                 end
 
       Chime.write_atomic_bytes(output_path, encoded_bytes)
-      info = Codec.inspect(encoded_bytes, filename: output_path, format: options.format)
+      info = Codec.inspect(encoded_bytes, filename: output_path, format: opts.format)
 
       CookResult.new(
         input_path: input_label,
@@ -383,12 +385,18 @@ module Chime
 
       files = Inspector.collect_files([input_dir])
       base_path = Path[File.expand_path(input_dir)]
+      seen_dests = {} of String => String
       pairs = files.map do |input_path|
         rel = Path[File.expand_path(input_path)].relative_to(base_path).to_s
         rel_dir = File.dirname(rel)
         dest_dir = rel_dir == "." ? output_dir : File.join(output_dir, rel_dir)
         stem = File.basename(input_path, File.extname(input_path))
         dest_path = File.join(dest_dir, "#{stem}#{options.format.extension}")
+        canon_dest = File.expand_path(dest_path)
+        if prev_src = seen_dests[canon_dest]?
+          raise ValidationError.new("Output collision in cook_directory: '#{prev_src}' and '#{input_path}' both target '#{dest_path}'")
+        end
+        seen_dests[canon_dest] = input_path
         {input_path, dest_path}
       end
 
