@@ -181,4 +181,70 @@ describe "Chime audit regressions and correctness fixes" do
     sig = Chime::Deduplicator.acoustic_signature(anti)
     sig.silent?.should be_false
   end
+
+  it "honors non_loop_globs over *_loop and smpl chunks with edit/loop_mode=1, and honors custom large_wav_ram_threshold in ImportAuditor" do
+    with_temp_dir do |dir|
+      buf = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 1, frequency: 440.0, amplitude: 0.3_f32)
+      forced_off_smpl = File.join(dir, "forced_off_loop.wav")
+      Chime.write(forced_off_smpl, buf, format: Chime::Format::WAV, loop_region: Chime::LoopRegion.new(100, 2000))
+      File.write("#{forced_off_smpl}.import", "[remap]\nimporter=\"wav\"\n\n[params]\nedit/loop_mode=0\ncompress/mode=0\n")
+
+      # Before enforcing, ImportAuditor flags edit/loop_mode=0 on a smpl-tagged WAV when non_loop_globs excludes it
+      info = Chime.inspect_file(forced_off_smpl)
+      issues_before = Chime::Godot::ImportAuditor.audit(
+        forced_off_smpl,
+        info,
+        non_loop_globs: ["forced_off_loop.*"],
+        large_wav_ram_threshold: 4000_i64
+      )
+      rules_before = issues_before.map(&.rule)
+      rules_before.should contain("godot4.non_loop_enabled")
+      rules_before.should contain("godot4.uncompressed_large_wav")
+
+      # Enforcer sets edit/loop_mode=1 (Disabled) so Godot ignores embedded smpl chunks, and compresses large WAV
+      rep = Chime::Godot::ImportEnforcer.run(
+        [dir],
+        Chime::Godot::ImportEnforcer::Options.new(
+          non_loop_globs: ["forced_off_loop.*"],
+          large_wav_ram_threshold: 4000_i64,
+          jobs: 1
+        )
+      )
+      rep.modified_files.should eq(1)
+      imp_text = File.read("#{forced_off_smpl}.import")
+      imp_text.should contain("edit/loop_mode=1")
+      imp_text.should contain("compress/mode=2")
+
+      issues_after = Chime::Godot::ImportAuditor.audit(
+        forced_off_smpl,
+        info,
+        non_loop_globs: ["forced_off_loop.*"],
+        large_wav_ram_threshold: 4000_i64
+      )
+      issues_after.should be_empty
+    end
+  end
+
+  it "computes integrated LUFS, LRA, true peak, and short-clip fallback accurately with compact hop-prefix buffering" do
+    # 7 seconds at 48 kHz (two distinct 3.5s segments so 3s LRA windows see full ~6 LU swing)
+    sr48 = 48000
+    seg_frames = (sr48 * 3.5).to_i32
+    part1 = Chime::AudioBuffer.sine(frames: seg_frames, sample_rate: sr48, channels: 1, frequency: 1000.0, amplitude: 0.5_f32)
+    part2 = Chime::AudioBuffer.sine(frames: seg_frames, sample_rate: sr48, channels: 1, frequency: 1000.0, amplitude: 0.25_f32)
+    combined = Slice(Float32).new(seg_frames * 2)
+    part1.samples.copy_to(combined)
+    part2.samples.copy_to(combined + seg_frames)
+    buf48 = Chime::AudioBuffer.new(combined, 1, sr48)
+
+    metrics = Chime::Analyzer.analyze(buf48)
+    metrics.integrated_lufs.should be_close(-11.0, 2.0)
+    metrics.loudness_range_lu.should be > 3.0
+    metrics.true_peak_dbtp.should be_close(-6.02, 0.2)
+
+    # Short <400ms clip fallback at 44.1 kHz
+    short_buf = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 2, frequency: 1000.0, amplitude: 0.5_f32)
+    short_m = Chime::Analyzer.analyze(short_buf)
+    short_m.integrated_lufs.should be_close(-6.5, 2.0)
+    short_m.loudness_range_lu.should eq(0.0)
+  end
 end

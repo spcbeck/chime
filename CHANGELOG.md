@@ -4,6 +4,14 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-10
+
+### Added
+* **Explicit non-loop glob override (`Chime.should_loop?`):** Added optional `non_loop_globs` parameter to override default loop heuristics cleanly per glob pattern.
+
+### Fixed
+* **Analyzer & Godot import enforcement (`Chime::Analyzer`, `Chime::Godot::ImportAuditor`, `Chime::Godot::ImportEnforcer`):** Hardened loop seam / audio signal analysis edge cases and Godot `.import` enforcement and regression checks.
+
 ## [0.5.1] - 2026-12-09
 
 ### Fixed

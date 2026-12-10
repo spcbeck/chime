@@ -223,9 +223,9 @@ module Chime
       return 0.0 if frames == 0 || samples.empty?
 
       max_peak = 0.0
-      t0 = TP_PHASES[0]
-      t1 = TP_PHASES[1]
-      t2 = TP_PHASES[2]
+      t0 = TP_PHASES[0].to_unsafe
+      t1 = TP_PHASES[1].to_unsafe
+      t2 = TP_PHASES[2].to_unsafe
 
       f_idx = 0
       while f_idx < frames
@@ -249,9 +249,9 @@ module Chime
       peaks = Array(Float64).new(frames, 0.0)
       return peaks if frames == 0 || samples.empty?
 
-      t0 = TP_PHASES[0]
-      t1 = TP_PHASES[1]
-      t2 = TP_PHASES[2]
+      t0 = TP_PHASES[0].to_unsafe
+      t1 = TP_PHASES[1].to_unsafe
+      t2 = TP_PHASES[2].to_unsafe
 
       f_idx = 0
       while f_idx < frames
@@ -275,9 +275,9 @@ module Chime
       channels : Int32,
       f_idx : Int32,
       ch : Int32,
-      t0 : StaticArray(Float64, 12),
-      t1 : StaticArray(Float64, 12),
-      t2 : StaticArray(Float64, 12),
+      t0 : Pointer(Float64),
+      t1 : Pointer(Float64),
+      t2 : Pointer(Float64),
     ) : Float64
       local_peak = samples[f_idx * channels + ch].abs.to_f64
       acc0 = 0.0
@@ -427,38 +427,76 @@ module Chime
       rlb_z2 = Array(Float64).new(channels, 0.0)
       weights = Array(Float64).new(channels) { |chan| channel_weight(chan, channels) }
 
-      prefix = Array(Float64).new(frames + 1, 0.0)
+      block_frames = Math.max(1, (0.4 * sr).round.to_i32)
+      hop_frames = Math.max(1, (0.1 * sr).round.to_i32)
+      st_frames = Math.max(1, (3.0 * sr).round.to_i32)
+      use_hop_prefix = (block_frames == 4 * hop_frames) && (!compute_lra || st_frames == 30 * hop_frames)
+
+      prefix_len = use_hop_prefix ? (frames // hop_frames + 1) : (frames + 1)
+      prefix = Array(Float64).new(prefix_len, 0.0)
       samples = buffer.samples
       running = 0.0
 
-      f_idx = 0
-      while f_idx < frames
-        base = f_idx * channels
-        e_sum = 0.0
-        ch = 0
-        while ch < channels
-          w = weights[ch]
-          if w > 0.0
-            x = samples[base + ch].to_f64
-            y1 = pre.b0 * x + pre_z1[ch]
-            pre_z1[ch] = pre.b1 * x - pre.a1 * y1 + pre_z2[ch]
-            pre_z2[ch] = pre.b2 * x - pre.a2 * y1
+      if use_hop_prefix
+        hop_counter = 0
+        hop_idx = 1
+        f_idx = 0
+        while f_idx < frames
+          base = f_idx * channels
+          e_sum = 0.0
+          ch = 0
+          while ch < channels
+            w = weights[ch]
+            if w > 0.0
+              x = samples[base + ch].to_f64
+              y1 = pre.b0 * x + pre_z1[ch]
+              pre_z1[ch] = pre.b1 * x - pre.a1 * y1 + pre_z2[ch]
+              pre_z2[ch] = pre.b2 * x - pre.a2 * y1
 
-            y2 = rlb.b0 * y1 + rlb_z1[ch]
-            rlb_z1[ch] = rlb.b1 * y1 - rlb.a1 * y2 + rlb_z2[ch]
-            rlb_z2[ch] = rlb.b2 * y1 - rlb.a2 * y2
+              y2 = rlb.b0 * y1 + rlb_z1[ch]
+              rlb_z1[ch] = rlb.b1 * y1 - rlb.a1 * y2 + rlb_z2[ch]
+              rlb_z2[ch] = rlb.b2 * y1 - rlb.a2 * y2
 
-            e_sum += w * y2 * y2
+              e_sum += w * y2 * y2
+            end
+            ch += 1
           end
-          ch += 1
+          running += e_sum
+          hop_counter += 1
+          if hop_counter == hop_frames
+            prefix[hop_idx] = running
+            hop_idx += 1
+            hop_counter = 0
+          end
+          f_idx += 1
         end
-        running += e_sum
-        prefix[f_idx + 1] = running
-        f_idx += 1
-      end
+      else
+        f_idx = 0
+        while f_idx < frames
+          base = f_idx * channels
+          e_sum = 0.0
+          ch = 0
+          while ch < channels
+            w = weights[ch]
+            if w > 0.0
+              x = samples[base + ch].to_f64
+              y1 = pre.b0 * x + pre_z1[ch]
+              pre_z1[ch] = pre.b1 * x - pre.a1 * y1 + pre_z2[ch]
+              pre_z2[ch] = pre.b2 * x - pre.a2 * y1
 
-      block_frames = Math.max(1, (0.4 * sr).round.to_i32)
-      hop_frames = Math.max(1, (0.1 * sr).round.to_i32)
+              y2 = rlb.b0 * y1 + rlb_z1[ch]
+              rlb_z1[ch] = rlb.b1 * y1 - rlb.a1 * y2 + rlb_z2[ch]
+              rlb_z2[ch] = rlb.b2 * y1 - rlb.a2 * y2
+
+              e_sum += w * y2 * y2
+            end
+            ch += 1
+          end
+          running += e_sum
+          prefix[f_idx + 1] = running
+          f_idx += 1
+        end
+      end
 
       # For short clips (< 400 ms), fall back to ungated whole-clip K-weighted mean square.
       if frames < block_frames
@@ -467,24 +505,30 @@ module Chime
       end
 
       abs_thresh_e = 10.0 ** ((-70.0 + 0.691) / 10.0)
-      lufs = compute_gated_lufs(prefix, frames, block_frames, hop_frames, abs_thresh_e)
-      lra = compute_lra ? compute_lra_from_prefix(prefix, frames, sr, hop_frames, abs_thresh_e) : 0.0
+      limit = use_hop_prefix ? (frames // hop_frames) : frames
+      win_slots = use_hop_prefix ? 4 : block_frames
+      hop_slots = use_hop_prefix ? 1 : hop_frames
+      st_win_slots = use_hop_prefix ? 30 : st_frames
+
+      lufs = compute_gated_lufs(prefix, limit, win_slots, hop_slots, block_frames.to_f64, abs_thresh_e)
+      lra = compute_lra ? compute_lra_from_prefix(prefix, limit, st_win_slots, hop_slots, st_frames.to_f64, abs_thresh_e) : 0.0
       {lufs, lra}
     end
 
     private def self.compute_gated_lufs(
       prefix : Array(Float64),
-      frames : Int32,
-      block_frames : Int32,
-      hop_frames : Int32,
+      limit : Int32,
+      win_slots : Int32,
+      hop_slots : Int32,
+      norm_frames : Float64,
       abs_thresh_e : Float64,
     ) : Float64
       block_energies = [] of Float64
       start = 0
-      while start + block_frames <= frames
-        mean_e = (prefix[start + block_frames] - prefix[start]) / block_frames.to_f64
+      while start + win_slots <= limit
+        mean_e = (prefix[start + win_slots] - prefix[start]) / norm_frames
         block_energies << mean_e
-        start += hop_frames
+        start += hop_slots
       end
 
       abs_gated = block_energies.select { |e| e >= abs_thresh_e }
@@ -502,20 +546,20 @@ module Chime
 
     private def self.compute_lra_from_prefix(
       prefix : Array(Float64),
-      frames : Int32,
-      sr : Float64,
-      hop_frames : Int32,
+      limit : Int32,
+      st_win_slots : Int32,
+      hop_slots : Int32,
+      norm_frames : Float64,
       abs_thresh_e : Float64,
     ) : Float64
-      st_frames = Math.max(1, (3.0 * sr).round.to_i32)
-      return 0.0 if frames < st_frames
+      return 0.0 if limit < st_win_slots
 
       st_energies = [] of Float64
       start = 0
-      while start + st_frames <= frames
-        mean_e = (prefix[start + st_frames] - prefix[start]) / st_frames.to_f64
+      while start + st_win_slots <= limit
+        mean_e = (prefix[start + st_win_slots] - prefix[start]) / norm_frames
         st_energies << mean_e if mean_e >= abs_thresh_e
-        start += hop_frames
+        start += hop_slots
       end
       return 0.0 if st_energies.size < 2
 

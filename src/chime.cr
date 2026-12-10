@@ -50,7 +50,7 @@ require "./chime/manifest"
 
 # Pure-Crystal WAV & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` support.
 module Chime
-  VERSION = "0.5.1"
+  VERSION = "0.6.0"
 
   @@mkdir_mutex = Mutex.new
 
@@ -142,7 +142,11 @@ module Chime
     info : AudioInfo? = nil,
     loop_globs : Array(String)? = nil,
     base_dir : String? = nil,
+    non_loop_globs : Array(String)? = nil,
   ) : Bool
+    if nlgs = non_loop_globs
+      return false if !nlgs.empty? && nlgs.any? { |glob| match_glob?(glob, path, base_dir: base_dir) }
+    end
     return true unless info.try(&.loop_region).nil?
     globs = (loop_globs && !loop_globs.empty?) ? loop_globs : DEFAULT_LOOP_GLOBS
     globs.any? { |glob| match_glob?(glob, path, base_dir: base_dir) }

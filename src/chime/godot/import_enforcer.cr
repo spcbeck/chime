@@ -17,6 +17,8 @@ module Chime
         property? disable_godot_dsp : Bool
         property? sync_wav_loop_markers : Bool
         property loop_globs : Array(String)?
+        property non_loop_globs : Array(String)?
+        property base_dir : String?
         property jobs : Int32
 
         def initialize(
@@ -29,6 +31,8 @@ module Chime
           @disable_godot_dsp : Bool = true,
           @sync_wav_loop_markers : Bool = true,
           @loop_globs : Array(String)? = nil,
+          @non_loop_globs : Array(String)? = nil,
+          @base_dir : String? = nil,
           @jobs : Int32 = Parallel.default_jobs,
         )
         end
@@ -151,7 +155,13 @@ module Chime
         options : Options,
       ) : Hash(String, String)
         targets = {} of String => String
-        is_loop = Chime.loop_asset?(audio_path, info, loop_globs: options.loop_globs)
+        is_loop = Chime.loop_asset?(
+          audio_path,
+          info,
+          loop_globs: options.loop_globs,
+          base_dir: options.base_dir,
+          non_loop_globs: options.non_loop_globs
+        )
 
         case info.format
         in Format::OGG, Format::MP3
@@ -165,14 +175,16 @@ module Chime
             targets["loop"] = "false"
           end
         in Format::WAV
-          if (lr = info.loop_region) && options.sync_wav_loop_markers?
-            targets["edit/loop_mode"] = "2"
-            targets["edit/loop_begin"] = lr.start_frame.to_s
-            targets["edit/loop_end"] = lr.end_frame.to_s
-          elsif is_loop
-            targets["edit/loop_mode"] = "2"
+          if is_loop
+            if (lr = info.loop_region) && options.sync_wav_loop_markers?
+              targets["edit/loop_mode"] = "2"
+              targets["edit/loop_begin"] = lr.start_frame.to_s
+              targets["edit/loop_end"] = lr.end_frame.to_s
+            else
+              targets["edit/loop_mode"] = "2"
+            end
           elsif options.enforce_non_loop_off?
-            targets["edit/loop_mode"] = "0"
+            targets["edit/loop_mode"] = info.loop_region.nil? ? "0" : "1"
           end
 
           compress_mode = if info.decoded_ram_bytes >= options.large_wav_ram_threshold

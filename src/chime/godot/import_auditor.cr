@@ -47,13 +47,21 @@ module Chime
         info : AudioInfo,
         loop_globs : Array(String)? = nil,
         base_dir : String? = nil,
+        non_loop_globs : Array(String)? = nil,
+        large_wav_ram_threshold : Int64 = LARGE_WAV_RAM_THRESHOLD,
       ) : Array(AuditIssue)
         issues = [] of AuditIssue
         import_path = "#{audio_path}.import"
         return issues unless File.file?(import_path)
 
         parsed = parse(File.read(import_path))
-        is_loop = Chime.loop_asset?(audio_path, info, loop_globs: loop_globs, base_dir: base_dir)
+        is_loop = Chime.loop_asset?(
+          audio_path,
+          info,
+          loop_globs: loop_globs,
+          base_dir: base_dir,
+          non_loop_globs: non_loop_globs
+        )
         ext = File.extname(audio_path).downcase
 
         case ext
@@ -79,16 +87,16 @@ module Chime
               severity: Severity::Warning,
               message: "Looping WAV has edit/loop_mode=#{loop_mode || "unset"} in .import (expected 2)"
             )
-          elsif !is_loop && loop_mode && loop_mode.in?("2", "3", "4")
+          elsif !is_loop && ((loop_mode && loop_mode.in?("2", "3", "4")) || (!info.loop_region.nil? && (loop_mode.nil? || loop_mode == "0")))
             issues << AuditIssue.new(
               path: import_path,
               rule: "godot4.non_loop_enabled",
               severity: Severity::Warning,
-              message: "Non-looping WAV has edit/loop_mode=#{loop_mode} in .import (expected 0)"
+              message: "Non-looping WAV has edit/loop_mode=#{loop_mode || "unset"} in .import (expected #{info.loop_region.nil? ? "0" : "1"})"
             )
           end
 
-          if info.decoded_ram_bytes >= LARGE_WAV_RAM_THRESHOLD && parsed.param("compress/mode") == "0"
+          if info.decoded_ram_bytes >= large_wav_ram_threshold && parsed.param("compress/mode") == "0"
             issues << AuditIssue.new(
               path: import_path,
               rule: "godot4.uncompressed_large_wav",
