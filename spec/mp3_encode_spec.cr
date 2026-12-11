@@ -22,9 +22,9 @@ describe "Chime MP3 encoding, gapless inspection, Cooker, Checker, and CLI" do
     next unless Chime::Codec::MP3.encode_supported?
 
     # 1. Determinism, VBR quality, and sample-rate preservation even at low quality (0.2)
-    [{44100, 1}, {48000, 2}, {22050, 1}].each do |(sr, ch)|
-      frames = sr
-      buf = Chime::AudioBuffer.sine(frames: frames, sample_rate: sr, channels: ch, frequency: 440.0, amplitude: 0.4_f32)
+    [{44100, 1}, {48000, 2}, {22050, 1}].each do |(sample_rate, ch)|
+      frames = sample_rate
+      buf = Chime::AudioBuffer.sine(frames: frames, sample_rate: sample_rate, channels: ch, frequency: 440.0, amplitude: 0.4_f32)
 
       vbr1 = Chime.encode(buf, format: Chime::Format::MP3, quality: 0.2_f32)
       vbr2 = Chime.encode(buf, format: Chime::Format::MP3, quality: 0.2_f32)
@@ -33,7 +33,7 @@ describe "Chime MP3 encoding, gapless inspection, Cooker, Checker, and CLI" do
 
       info = Chime::Codec.inspect(vbr1, filename: "tone.mp3")
       info.format.should eq(Chime::Format::MP3)
-      info.sample_rate.should eq(sr)
+      info.sample_rate.should eq(sample_rate)
       info.channels.should eq(ch)
       info.frames.should eq(frames.to_i64)
       info.duration_sec.should be_close(1.0, 0.01)
@@ -41,7 +41,7 @@ describe "Chime MP3 encoding, gapless inspection, Cooker, Checker, and CLI" do
 
       {% unless flag?(:without_mpg123) %}
         dec = Chime.decode(vbr1, format: Chime::Format::MP3)
-        dec.sample_rate.should eq(sr)
+        dec.sample_rate.should eq(sample_rate)
         dec.channels.should eq(ch)
         dec.frames.should eq(frames)
       {% end %}

@@ -4,6 +4,11 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+* **Ameba compliance (`spec/mp3_encode_spec.cr`):** Renamed `sr` block parameter to `sample_rate` to satisfy `Naming/BlockParameterName` in CI.
+
 ## [0.6.0] - 2026-12-10
 
 ### Added
