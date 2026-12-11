@@ -14,6 +14,7 @@ jobs:
 
       - name: Install native audio dependencies
         run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y libogg-dev libvorbis-dev libmpg123-dev libmp3lame-dev flac lame
 
@@ -26,12 +27,29 @@ jobs:
       - name: Check formatting
         run: crystal tool format --check src spec
 
-      - name: Run Ameba linter
+      - name: Resolve Crystal version
+        id: crystal-ver
+        run: echo "version=$(crystal --version | head -n1)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Ameba binary
+        id: ameba-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/ameba
+          key: ameba-v1.7.0-${{ runner.os }}-${{ steps.crystal-ver.outputs.version }}
+
+      - name: Build Ameba
+        if: steps.ameba-cache.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 https://github.com/crystal-ameba/ameba.git /tmp/ameba
-          cd /tmp/ameba && shards build --release
-          cd "$GITHUB_WORKSPACE"
-          /tmp/ameba/bin/ameba src spec
+          git clone --depth 1 --branch v1.7.0 https://github.com/crystal-ameba/ameba.git /tmp/ameba
+          cd /tmp/ameba
+          shards install
+          shards build --release
+          mkdir -p ~/.local/bin
+          cp bin/ameba ~/.local/bin/ameba
+
+      - name: Run Ameba linter
+        run: ~/.local/bin/ameba --no-color src spec
 
       - name: Build CLI binary
         run: shards build --no-debug -Dexecution_context
