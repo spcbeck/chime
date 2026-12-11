@@ -109,6 +109,7 @@ module Chime
         opts.on("--format FMT", "Output format: ogg, wav, aiff, or mp3") { |v| opts_cfg.format = Format.parse(v) }
         opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0] (Vorbis quality or MP3 VBR)") { |v| opts_cfg.quality = v.to_f32 }
         opts.on("--bitrate KBPS", "MP3 CBR bitrate in kbps (8..320; overrides VBR quality)") { |v| opts_cfg.bitrate = v.to_i32 }
+        opts.on("--mp3-quality N", "LAME MP3 algorithm quality [0..9], lower=slower/higher quality (default: #{Codec::MP3::DEFAULT_LAME_QUALITY})") { |v| opts_cfg.mp3_quality = v.to_i32 }
         opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32; cli_set << :sample_rate }
         opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32; cli_set << :channels }

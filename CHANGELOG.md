@@ -4,6 +4,20 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
+### Added
+* **Configurable LAME MP3 algorithm quality (`--mp3-quality 0..9`):** Added `mp3_quality` (`0..9`) across `Codec::MP3.encode`, `Codec.encode`, `Chime.encode`, `Chime.write`, `CookOptions`, `chime cook --mp3-quality`, and `chime.yml` manifests.
+* **Cross-ecosystem feature comparison & benchmark suite (`benchmarks/`):** Added `benchmarks/run.cr` and `benchmarks/README.md` comparing `chime` against `ffmpeg`/`ffprobe`, `sox`, `rsgain`, `mediainfo`, `ffmpeg-normalize`, `czkawka_cli`, `oggenc`, and `lame` across metadata inspection, BS.1770-4 loudness analysis, batch DSP/LUFS mastering, pure codec throughput, acoustic deduplication, and end-to-end Godot 4 pipelines.
+
+### Changed
+* **Default LAME MP3 quality (`-q 3`):** Changed `Codec::MP3::DEFAULT_LAME_QUALITY` from `2` to `3` (matching LAME and FFmpeg defaults) for ~2–4× faster MP3 encoding while keeping `--mp3-quality 2` available when maximum psychoacoustic search is desired.
+* **Cross-format acoustic deduplication (`Chime::Deduplicator.acoustic_signature`):** Filtered zero-crossing analysis with a 4 kHz 1-pole low-pass filter and weighted `mean_zcr_hz` by per-bin RMS energy so lossy high-frequency rolloff and quiet tails do not skew WAV↔OGG/MP3 similarity.
+
+### Fixed
+* **Parallel MP3 decoding thread-safety (`Chime::Codec::MP3`):** Guarded `mpg123_init`/`mpg123_new` and `mpg123_close`/`mpg123_delete` with `@@mpg123_mutex` while keeping stream decoding parallel, eliminating intermittent `SIGBUS` (`signal 10`) crashes under `-Dexecution_context`.
+* **Manifest float parsing (`Chime::Manifest`):** Applied `YamlFloatConverter` to all `Float64?` fields in `CookFields` and `BudgetFields` so integer YAML scalars (such as `target_lufs: -16` or `auto_loop_crossfade_ms: 80`) parse cleanly.
+
 ## [0.6.2] - 2026-12-10
 
 ### Fixed

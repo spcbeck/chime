@@ -247,4 +247,44 @@ describe "Chime audit regressions and correctness fixes" do
     short_m.integrated_lufs.should be_close(-6.5, 2.0)
     short_m.loudness_range_lu.should eq(0.0)
   end
+
+  it "accepts integer YAML scalars for Float64 fields in chime.yml Manifest.load" do
+    with_temp_dir do |dir|
+      manifest_path = File.join(dir, "chime.yml")
+      File.write(manifest_path, <<-YAML)
+        version: 1
+        defaults:
+          format: ogg
+          quality: 1
+          auto_loop_crossfade_ms: 80
+          target_lufs: -16
+          ceiling_db: -1
+          fade_in_ms: 5
+          fade_out_ms: 10
+          budgets:
+            max_duration: 10
+            min_duration: 0
+            max_peak_db: -1
+            max_true_peak_dbtp: 0
+            min_lufs: -20
+            max_lufs: -12
+            max_leading_silence_ms: 15
+            max_trailing_silence_ms: 20
+        sets:
+          - name: sfx
+            source: raw
+            output: cooked
+        YAML
+
+      manifest = Chime::Manifest.load(manifest_path)
+      d = manifest.defaults.not_nil!
+      d.auto_loop_crossfade_ms.should eq(80.0)
+      d.target_lufs.should eq(-16.0)
+      d.ceiling_db.should eq(-1.0)
+      b = d.budgets.not_nil!
+      b.max_duration.should eq(10.0)
+      b.max_peak_db.should eq(-1.0)
+      b.max_leading_silence_ms.should eq(15.0)
+    end
+  end
 end

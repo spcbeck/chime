@@ -4,3 +4,6 @@ lib/
 shard.lock
 *.dwarf
 .DS_Store
+benchmarks/.fixtures/
+benchmarks/.out/
+benchmarks/results.json

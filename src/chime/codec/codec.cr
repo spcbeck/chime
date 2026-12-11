@@ -33,12 +33,13 @@ module Chime
       dither : Bool = false,
       loop_region : LoopRegion? = nil,
       bitrate : Int32? = nil,
+      mp3_quality : Int32 = MP3::DEFAULT_LAME_QUALITY,
     ) : Nil
       case format
       when .wav?  then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
       when .ogg?  then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
       when .aiff? then AIFF.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
-      when .mp3?  then MP3.encode(buffer, io, quality: quality, bitrate: bitrate)
+      when .mp3?  then MP3.encode(buffer, io, quality: quality, bitrate: bitrate, mp3_quality: mp3_quality)
       when .flac?
         raise ValidationError.new("Format '#{format.label}' is decode-only; cannot encode to #{format.label}")
       else
@@ -54,9 +55,10 @@ module Chime
       dither : Bool = false,
       loop_region : LoopRegion? = nil,
       bitrate : Int32? = nil,
+      mp3_quality : Int32 = MP3::DEFAULT_LAME_QUALITY,
     ) : Bytes
       io = IO::Memory.new
-      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate)
+      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality)
       io.to_slice
     end
 

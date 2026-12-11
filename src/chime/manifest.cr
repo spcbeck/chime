@@ -9,26 +9,40 @@ module Chime
     class BudgetFields
       include YAML::Serializable
 
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_duration : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter min_duration : Float64?
       getter max_file_size : Int64?
       getter max_ram : Int64?
       getter sample_rate : Int32?
       getter channels : Int32?
       getter? require_mono : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_peak_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_true_peak_dbtp : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter min_lufs : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_lufs : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter min_rms_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_rms_db : Float64?
       getter? forbid_clipping : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_dc_offset : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_leading_silence_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_trailing_silence_ms : Float64?
       getter? forbid_fake_stereo : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter min_stereo_correlation : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_loop_seam_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_lra_lu : Float64?
       getter loop_globs : Array(String)?
       getter? strict : Bool?
@@ -39,8 +53,10 @@ module Chime
 
     module CookFields
       getter format : String?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter quality : Float64?
       getter bitrate : Int32?
+      getter mp3_quality : Int32?
       getter bit_depth : Int32?
       getter sample_rate : Int32?
       getter channels : Int32?
@@ -60,15 +76,25 @@ module Chime
       getter pitch_semitones : Float64?
       getter? remove_dc : Bool?
       getter? trim_silence : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter trim_threshold_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter trim_pad_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter trim_fade_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter fade_in_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter fade_out_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter loop_crossfade_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter auto_loop_crossfade_ms : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter target_lufs : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter target_peak_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter ceiling_db : Float64?
       getter? no_limiter : Bool?
       getter? true_peak_limit : Bool?
@@ -78,7 +104,9 @@ module Chime
       getter? verify_encoded : Bool?
       getter? emit_randomizer : Bool?
       getter randomizer_mode : String?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter random_pitch : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter random_volume_offset_db : Float64?
       getter group_suffix_regex : String?
       getter output_suffix : String?
@@ -96,6 +124,9 @@ module Chime
         end
         if br = bitrate
           raise ValidationError.new("#{context}: bitrate must be in [8, 320] kbps (got #{br})") if br < 8 || br > 320
+        end
+        if mq = mp3_quality
+          raise ValidationError.new("#{context}: mp3_quality must be in [0, 9] (got #{mq})") if mq < 0 || mq > 9
         end
         if bd = bit_depth
           raise ValidationError.new("#{context}: bit_depth must be 16, 24, or 32 (got #{bd})") unless bd.in?(16, 24, 32)
@@ -355,6 +386,7 @@ module Chime
       fmt = Format.parse(fmt_str)
       quality = (entry.quality || d.try(&.quality) || 0.6).to_f32
       bitrate = entry.bitrate || d.try(&.bitrate)
+      mp3_quality = entry.mp3_quality || d.try(&.mp3_quality) || Codec::MP3::DEFAULT_LAME_QUALITY
       bit_depth = entry.bit_depth || d.try(&.bit_depth) || 16
       sample_rate = entry.sample_rate || d.try(&.sample_rate) || p.try(&.sample_rate)
       is_mono = resolve_bool(entry.mono?, d.try(&.mono?), p.try(&.mono?) || false)
@@ -378,6 +410,7 @@ module Chime
         format: fmt,
         quality: quality,
         bitrate: bitrate,
+        mp3_quality: mp3_quality,
         bit_depth: bit_depth,
         sample_rate: sample_rate,
         channels: channels,

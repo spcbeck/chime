@@ -264,6 +264,44 @@ describe "Chime Phase B (Loop Markers, DSP, Godot Enforcer/Randomizer, Deduplica
 
       out_io.clear
       Chime::CLI.run(["godot-randomizer", dir, "--res-root", dir, "--json"], out_io, err_io).should eq(0)
+
+      # Cross-format broadband/noisy SFX WAV <-> OGG acoustic deduplication at default threshold (0.985)
+      noisy_dir = File.join(dir, "noisy_dup")
+      FileUtils.mkdir_p(noisy_dir)
+      sr48 = 48000
+      n_frames = (sr48 * 2.5).to_i32
+      rng = Random.new(42)
+      make_noisy_sfx = ->(base_hz : Float64) do
+        buf = Chime::AudioBuffer.zeros(frames: n_frames, sample_rate: sr48, channels: 2)
+        lp_l = 0.0
+        lp_r = 0.0
+        n_frames.times do |frame|
+          if frame < 4800 || frame >= n_frames - 4800
+            buf.set_sample(frame, 0, 0.0_f32)
+            buf.set_sample(frame, 1, 0.0_f32)
+            next
+          end
+          t = frame.to_f64 / sr48
+          env = Math.exp(-2.2 * (frame - 4800).to_f64 / (n_frames - 9600))
+          lp_l = 0.85 * lp_l + 0.15 * (rng.rand * 2.0 - 1.0)
+          lp_r = 0.85 * lp_r + 0.15 * (rng.rand * 2.0 - 1.0)
+          sig_l = (0.4 * Math.sin(Math::TAU * base_hz * t) + 0.35 * lp_l) * env * 0.5
+          sig_r = (0.4 * Math.sin(Math::TAU * base_hz * 1.002 * t + 0.25) + 0.35 * lp_r) * env * 0.5
+          buf.set_sample(frame, 0, sig_l.to_f32)
+          buf.set_sample(frame, 1, sig_r.to_f32)
+        end
+        buf
+      end
+
+      sfx_a = make_noisy_sfx.call(330.0)
+      sfx_b = make_noisy_sfx.call(610.0)
+      Chime.write(File.join(noisy_dir, "sfx_a.wav"), sfx_a, format: Chime::Format::WAV)
+      Chime.write(File.join(noisy_dir, "sfx_a_copy.ogg"), sfx_a, format: Chime::Format::OGG, quality: 0.6_f32)
+      Chime.write(File.join(noisy_dir, "sfx_b.wav"), sfx_b, format: Chime::Format::WAV)
+
+      noisy_rep = Chime::Deduplicator.run([noisy_dir], mode: Chime::Deduplicator::Mode::Acoustic)
+      noisy_rep.duplicate_groups.should eq(1)
+      noisy_rep.groups[0].occurrences.map { |occ| File.basename(occ.path) }.sort!.should eq(["sfx_a.wav", "sfx_a_copy.ogg"])
     end
   end
 end

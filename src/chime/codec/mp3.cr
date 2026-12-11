@@ -5,6 +5,8 @@ module Chime
     # Pure-Crystal MP3 frame/Xing/VBRI/LAME header inspector, `libmpg123` PCM decoder (opt out with `-Dwithout_mpg123`),
     # and `libmp3lame` encoder (opt out with `-Dwithout_lame`, falling back to `lame`/`ffmpeg` CLI).
     module MP3
+      DEFAULT_LAME_QUALITY = 3
+
       private MPEG1_BITRATES = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
       private MPEG2_BITRATES = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
 
@@ -111,23 +113,14 @@ module Chime
           fun mpg123_read(mh : Handle, outmemory : UInt8*, outmemsize : LibC::SizeT, done : LibC::SizeT*) : Int32
         end
 
-        @@mpg123_init_guard = Atomic(Int32).new(0)
-        @@mpg123_init_done = Atomic(Int32).new(0)
+        @@mpg123_mutex = Mutex.new
+        @@mpg123_initialized = false
 
         private def self.ensure_mpg123_init : Nil
-          return if @@mpg123_init_done.get == 1
-          while !@@mpg123_init_guard.compare_and_set(0, 1)[1]
-            Fiber.yield
-          end
-          begin
-            if @@mpg123_init_done.get == 0
-              rc = LibMpg123.mpg123_init
-              raise CodecError.new("mpg123_init failed (err=#{rc})") unless rc == LibMpg123::OK
-              @@mpg123_init_done.set(1)
-            end
-          ensure
-            @@mpg123_init_guard.set(0)
-          end
+          return if @@mpg123_initialized
+          rc = LibMpg123.mpg123_init
+          raise CodecError.new("mpg123_init failed (err=#{rc})") unless rc == LibMpg123::OK
+          @@mpg123_initialized = true
         end
       {% end %}
 
@@ -203,9 +196,13 @@ module Chime
         io : IO,
         quality : Float32 = 0.6_f32,
         bitrate : Int32? = nil,
+        mp3_quality : Int32 = DEFAULT_LAME_QUALITY,
       ) : Nil
         if quality < -0.1_f32 || quality > 1.0_f32
           raise ValidationError.new("MP3 quality must be in [-0.1, 1.0] (got #{quality})")
+        end
+        if mp3_quality < 0 || mp3_quality > 9
+          raise ValidationError.new("MP3 algorithm quality must be in [0, 9] (got #{mp3_quality})")
         end
         if br = bitrate
           if br < 8 || br > 320
@@ -220,9 +217,9 @@ module Chime
         end
 
         {% unless flag?(:without_lame) %}
-          encode_with_libmp3lame(buffer, io, quality, bitrate)
+          encode_with_libmp3lame(buffer, io, quality, bitrate, mp3_quality)
         {% else %}
-          encode_with_cli(buffer, io, quality, bitrate)
+          encode_with_cli(buffer, io, quality, bitrate, mp3_quality)
         {% end %}
       end
 
@@ -241,6 +238,7 @@ module Chime
           io : IO,
           quality : Float32,
           bitrate : Int32?,
+          mp3_quality : Int32,
         ) : Nil
           gfp = LibMp3Lame.lame_init
           raise CodecError.new("lame_init failed") if gfp.null?
@@ -256,7 +254,7 @@ module Chime
             LibMp3Lame.lame_set_out_samplerate(gfp, out_sr)
             LibMp3Lame.lame_set_num_channels(gfp, buffer.channels)
             LibMp3Lame.lame_set_mode(gfp, buffer.channels == 1 ? LibMp3Lame::MONO : LibMp3Lame::JOINT_STEREO)
-            LibMp3Lame.lame_set_quality(gfp, 2)
+            LibMp3Lame.lame_set_quality(gfp, mp3_quality)
             LibMp3Lame.lame_set_bWriteVbrTag(gfp, 1)
             LibMp3Lame.lame_set_findReplayGain(gfp, 0)
 
@@ -338,6 +336,7 @@ module Chime
           io : IO,
           quality : Float32,
           bitrate : Int32?,
+          mp3_quality : Int32,
         ) : Nil
           lame_bin = Process.find_executable("lame")
           ffmpeg_bin = lame_bin ? nil : Process.find_executable("ffmpeg")
@@ -357,7 +356,7 @@ module Chime
             args = [] of String
             bin = if lbin = lame_bin
                     args << "--silent"
-                    args << "-q" << "2"
+                    args << "-q" << mp3_quality.to_s
                     if br = bitrate
                       args << "-b" << nearest_mpeg_bitrate(br, buffer.sample_rate).to_s
                     else
@@ -373,7 +372,7 @@ module Chime
                     fbin = ffmpeg_bin
                     raise CodecError.new("MP3 encoder binary missing") unless fbin
                     args << "-y" << "-v" << "error" << "-i" << tmp_wav
-                    args << "-c:a" << "libmp3lame" << "-write_xing" << "1" << "-id3v2_version" << "0"
+                    args << "-c:a" << "libmp3lame" << "-compression_level" << mp3_quality.to_s << "-write_xing" << "1" << "-id3v2_version" << "0"
                     if br = bitrate
                       args << "-b:a" << "#{nearest_mpeg_bitrate(br, buffer.sample_rate)}k"
                     else
@@ -404,9 +403,11 @@ module Chime
 
       def self.decode(bytes : Bytes) : AudioBuffer
         {% unless flag?(:without_mpg123) %}
-          ensure_mpg123_init
           err = 0
-          mh = LibMpg123.mpg123_new(Pointer(UInt8).null, pointerof(err))
+          mh = @@mpg123_mutex.synchronize do
+            ensure_mpg123_init
+            LibMpg123.mpg123_new(Pointer(UInt8).null, pointerof(err))
+          end
           raise CodecError.new("mpg123_new failed (err=#{err})") if mh.null?
 
           begin
@@ -470,8 +471,10 @@ module Chime
 
             AudioBuffer.new(samples, channels, sr)
           ensure
-            LibMpg123.mpg123_close(mh)
-            LibMpg123.mpg123_delete(mh)
+            @@mpg123_mutex.synchronize do
+              LibMpg123.mpg123_close(mh)
+              LibMpg123.mpg123_delete(mh)
+            end
           end
         {% else %}
           _ = bytes

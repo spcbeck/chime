@@ -325,4 +325,70 @@ describe "Chime MP3 encoding, gapless inspection, Cooker, Checker, and CLI" do
       JSON.parse(out_io.to_s)["passed"].as_bool.should be_true
     end
   end
+
+  {% unless flag?(:without_mpg123) %}
+    it "decodes MP3 streams safely across parallel workers" do
+      buf = Chime::AudioBuffer.sine(frames: 44100, sample_rate: 44100, channels: 2, frequency: 440.0, amplitude: 0.3_f32)
+      mp3_bytes = Chime.encode(buf, format: Chime::Format::MP3, bitrate: 192)
+      items = Array(Bytes).new(24, mp3_bytes)
+      decoded = Chime::Parallel.map(items, jobs: 8) do |bytes|
+        Chime::Codec::MP3.decode(bytes).frames
+      end
+      decoded.size.should eq(24)
+      decoded.each { |frames| frames.should be_close(44100, 2500) }
+    end
+  {% end %}
+
+  it "defaults MP3 algorithm quality to 3 and supports --mp3-quality in encode, CLI, and chime.yml" do
+    Chime::Codec::MP3::DEFAULT_LAME_QUALITY.should eq(3)
+    Chime::CookOptions.new.mp3_quality.should eq(3)
+
+    buf = Chime::AudioBuffer.sine(frames: 22050, sample_rate: 44100, channels: 1, frequency: 440.0, amplitude: 0.3_f32)
+    expect_raises(Chime::ValidationError, /MP3 algorithm quality/) do
+      Chime.encode(buf, format: Chime::Format::MP3, bitrate: 128, mp3_quality: -1)
+    end
+    expect_raises(Chime::ValidationError, /MP3 algorithm quality/) do
+      Chime.encode(buf, format: Chime::Format::MP3, bitrate: 128, mp3_quality: 10)
+    end
+
+    mp3_q2 = Chime.encode(buf, format: Chime::Format::MP3, bitrate: 192, mp3_quality: 2)
+    Chime::Codec.inspect(mp3_q2, filename: "q2.mp3").format.should eq(Chime::Format::MP3)
+
+    with_temp_dir do |dir|
+      raw_wav = File.join(dir, "tone.wav")
+      out_mp3 = File.join(dir, "tone_q2.mp3")
+      Chime.write(raw_wav, buf, format: Chime::Format::WAV)
+
+      out_io = IO::Memory.new
+      err_io = IO::Memory.new
+      Chime::CLI.run(
+        ["cook", raw_wav, "-o", out_mp3, "--format", "mp3", "--bitrate", "192", "--mp3-quality", "2", "--no-verify"],
+        out_io,
+        err_io
+      ).should eq(0)
+      File.file?(out_mp3).should be_true
+
+      raw_dir = File.join(dir, "raw")
+      cooked_dir = File.join(dir, "cooked")
+      FileUtils.mkdir_p(raw_dir)
+      FileUtils.cp(raw_wav, File.join(raw_dir, "tone.wav"))
+      manifest_path = File.join(dir, "chime.yml")
+      File.write(manifest_path, <<-YAML)
+        version: 1
+        defaults:
+          format: mp3
+          bitrate: 192
+          mp3_quality: 2
+          verify_encoded: false
+        sets:
+          - name: sfx
+            source: raw
+            output: cooked
+        YAML
+
+      rep = Chime::Manifest.load(manifest_path).cook(manifest_path)
+      rep.files_cooked.should eq(1)
+      File.file?(File.join(cooked_dir, "tone.mp3")).should be_true
+    end
+  end
 end

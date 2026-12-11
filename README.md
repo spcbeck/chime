@@ -48,9 +48,9 @@ synth_tool | chime cook - -o cooked/synth.ogg --input-format f32le --input-rate 
 # Extract dry weapon stems with timestamp-guided backward onset snapping and optional pitch shift
 chime slice raw/weapon_take.wav -o stems/shot_01.wav --at 1.45 --window 120 --duration 450 --fade-in 2 --fade-out 15 --pitch-semitones -2
 
-# Cook browser-compatible MP3 (Safari/iOS + Chrome/Firefox) with VBR quality or CBR --bitrate
+# Cook browser-compatible MP3 (Safari/iOS + Chrome/Firefox) with VBR quality, CBR --bitrate, or --mp3-quality 0..9 (default 3)
 chime cook raw/bgm.wav -o cooked/bgm.mp3 --format mp3 --quality 0.7 --target-lufs -16 --ceiling -1.0
-chime cook raw/vo.wav -o cooked/vo.mp3 --format mp3 --mono --bitrate 128 --target-lufs -16 --ceiling -1.0 --trim-silence
+chime cook raw/vo.wav -o cooked/vo.mp3 --format mp3 --mono --bitrate 128 --mp3-quality 2 --target-lufs -16 --ceiling -1.0 --trim-silence
 
 # Batch-cook a directory in parallel, or run a standalone chime.yml manifest
 chime cook raw/sfx -o cooked/sfx --format ogg --target-lufs -16 --jobs 8
@@ -78,6 +78,8 @@ Encoded MP3 outputs include LAME Xing/Info gapless encoder-delay and encoder-pad
 
 ## Manifest (`chime.yml`)
 
+Manifest fields support `mp3_quality` (`0..9`, default `3`), and numeric float fields accept both integer and decimal YAML scalars (e.g. `target_lufs: -16` or `-16.0`, `auto_loop_crossfade_ms: 80`).
+
 ```yaml
 version: 1
 target: godot4
@@ -100,3 +102,17 @@ sets:
       require_mono: true
       max_leading_silence_ms: 15
 ```
+
+## Benchmarks & Ecosystem Comparison
+
+Measured on an Apple M5 (10 cores, macOS) across 40 deterministic files (`157.5 s` audio, median of 3 timed runs):
+
+| Workload | `chime` (10T) | Closest CLI Competitors | Result |
+| :--- | ---: | :--- | :--- |
+| **Container Metadata (B1)** | **15.3 ms** | `soxi` (10T): 47.4 ms · `mediainfo` (1T batch): 219.4 ms · `ffprobe` (10T): 283.6 ms | **14.4×** faster than `mediainfo`, **18.6×** faster than `ffprobe` |
+| **BS.1770-4 LUFS + 4× True Peak (B2)** | **67.7 ms** | `ffmpeg ebur128` (10T): 991.4 ms · `rsgain easy -m 10`: 1,159.4 ms | **14.6×** faster than `ffmpeg`, **17.1×** faster than `rsgain` |
+| **Full `-16 LUFS` Mastering → MP3 192k (B3b)** | **433.5 ms** (`--no-verify`)<br>**567.8 ms** (default + verify) | `ffmpeg` 2-pass `loudnorm` (10T): 1,964.3 ms · `ffmpeg-normalize` (10T / 1T): 4,713.7 / 13,733.5 ms | **3.5×–4.5×** faster than `ffmpeg`, **24×–32×** faster than `ffmpeg-normalize`; **0.18 LU** (OGG) / **0.36 LU** (MP3) max error vs **1.51 LU** for FFmpeg `loudnorm` |
+| **Raw WAV → MP3 192k (B4b)** | **302.1 ms** (`-q 3`) | `lame -b 192` (10T): 325.0 ms · `ffmpeg` (10T): 667.9 ms | Faster than `lame` CLI and **2.2×** faster than `ffmpeg` |
+| **Acoustic Deduplication (B5)** | **52.4 ms** | `czkawka_cli music -s CONTENT`: 196.6 ms | **3.75×** faster with **12/12** recall (vs **4/12**) on short SFX |
+
+See [`benchmarks/README.md`](benchmarks/README.md) for the full 12-dimension cross-ecosystem feature matrix (`ffmpeg`, `sox`, `rsgain`, `mediainfo`/`mediaconch`, `ffmpeg-normalize`, `czkawka_cli`, `AudioHit`, `audiosprite`, `Wwise`/`FMOD`, and Python/Rust library stacks), complete B1–B6 tables, and reproduction instructions.

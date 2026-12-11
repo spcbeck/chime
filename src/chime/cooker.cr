@@ -5,6 +5,7 @@ module Chime
     property format : Format
     property quality : Float32
     property bitrate : Int32?
+    property mp3_quality : Int32
     property bit_depth : Int32
     property sample_rate : Int32?
     property channels : Int32?
@@ -38,6 +39,7 @@ module Chime
       @format : Format = Format::OGG,
       @quality : Float32 = 0.6_f32,
       @bitrate : Int32? = nil,
+      @mp3_quality : Int32 = Codec::MP3::DEFAULT_LAME_QUALITY,
       @bit_depth : Int32 = 16,
       @sample_rate : Int32? = nil,
       @channels : Int32? = nil,
@@ -417,7 +419,8 @@ module Chime
         bit_depth: options.bit_depth,
         dither: options.dither?,
         loop_region: loop_region,
-        bitrate: options.bitrate
+        bitrate: options.bitrate,
+        mp3_quality: options.mp3_quality
       )
     end
 

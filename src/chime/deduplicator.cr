@@ -196,6 +196,14 @@ module Chime
       rms_bins = Array(Float64).new(BINS, 0.0)
       zcr_bins = Array(Float64).new(BINS, 0.0)
       total_crossings = 0
+      sr_f = Math.max(1.0, trimmed.sample_rate.to_f64)
+      # Low-pass ZCR at 4 kHz so lossy high-frequency rolloff (OGG/MP3) does not skew cross-format fingerprints.
+      cutoff_hz = Math.min(4000.0, sr_f * 0.45)
+      lp_alpha = 1.0 - Math.exp(-Math::TAU * cutoff_hz / sr_f)
+      lp_state = samples[0].to_f64 * inv_peak
+      prev_lp = lp_state
+      weighted_zcr_sum = 0.0
+      energy_sum = 0.0
 
       BINS.times do |bin|
         lo = (bin * frames) // BINS
@@ -203,27 +211,31 @@ module Chime
         count = hi - lo
         sum_sq = 0.0
         crossings = 0
-        prev = samples[lo].to_f64 * inv_peak
 
         idx = lo
         while idx < hi
           cur = samples[idx].to_f64 * inv_peak
           sum_sq += cur * cur
-          if idx > lo && ((prev >= 0.0 && cur < 0.0) || (prev < 0.0 && cur >= 0.0))
+          lp_state += lp_alpha * (cur - lp_state)
+          if idx > lo && ((prev_lp >= 0.0 && lp_state < 0.0) || (prev_lp < 0.0 && lp_state >= 0.0))
             crossings += 1
           end
-          prev = cur
+          prev_lp = lp_state
           idx += 1
         end
 
-        rms_bins[bin] = Math.sqrt(sum_sq / count.to_f64)
-        zcr_bins[bin] = crossings.to_f64 / count.to_f64
+        bin_energy = sum_sq / count.to_f64
+        bin_zcr = crossings.to_f64 / count.to_f64
+        rms_bins[bin] = Math.sqrt(bin_energy)
+        zcr_bins[bin] = bin_zcr
+        weighted_zcr_sum += (bin_zcr * sr_f) * bin_energy
+        energy_sum += bin_energy
         total_crossings += crossings
       end
 
       normalize_l2!(rms_bins)
       normalize_l2!(zcr_bins)
-      mean_zcr_hz = total_crossings.to_f64 / trimmed.duration
+      mean_zcr_hz = energy_sum > 0.0 ? (weighted_zcr_sum / energy_sum) : (total_crossings.to_f64 / trimmed.duration)
 
       digest = Digest::SHA256.new
       meta = IO::Memory.new(16)
