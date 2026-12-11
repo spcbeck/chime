@@ -351,7 +351,7 @@ module Chime
 
           begin
             File.open(tmp_wav, "wb") do |wav_io|
-              WAV.encode(buffer, wav_io, bit_depth: 32)
+              WAV.encode(buffer, wav_io, bit_depth: 24)
             end
 
             args = [] of String

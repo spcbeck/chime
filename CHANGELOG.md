@@ -4,6 +4,11 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-10
+
+### Fixed
+* **Linux `-Dwithout_lame` MP3 encoding (`Chime::Codec::MP3.encode_with_cli`):** Encoded the intermediate WAV as 24-bit PCM (`format_tag = 1`) instead of 32-bit IEEE float (`format_tag = 3`) so `lame` builds without `libsndfile` (such as Ubuntu/Debian `lame`) read samples accurately.
+
 ## [0.6.1] - 2026-12-10
 
 ### Fixed
