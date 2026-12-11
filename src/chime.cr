@@ -52,7 +52,7 @@ require "./chime/manifest"
 
 # Pure-Crystal WAV & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` support.
 module Chime
-  VERSION = "0.7.0"
+  VERSION = "0.8.0"
 
   @@mkdir_mutex = Sync::Mutex.new
 

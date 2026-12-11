@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
-          sudo apt-get install -y libogg-dev libvorbis-dev libmpg123-dev libmp3lame-dev flac lame
+          sudo apt-get install -y libogg-dev libvorbis-dev libopus-dev libmpg123-dev libmp3lame-dev flac lame
 
       - name: Install Crystal
         uses: crystal-lang/install-crystal@v1
