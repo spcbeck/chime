@@ -201,8 +201,8 @@ module Chime
             targets["edit/trim"] = "false"
             targets["edit/normalize"] = "false"
           end
-        in Format::FLAC, Format::AIFF
-          # Not native Godot 4 runtime audio import formats; leave untouched.
+        in Format::FLAC, Format::AIFF, Format::OPUS, Format::QOA
+          # Not standard Godot 4 AudioStreamOggVorbis/WAV/MP3 import targets; leave untouched.
         end
 
         targets

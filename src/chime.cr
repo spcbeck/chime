@@ -43,6 +43,7 @@ require "./chime/presets"
 require "./chime/godot/import_auditor"
 require "./chime/godot/import_enforcer"
 require "./chime/godot/randomizer_emitter"
+require "./chime/godot/interactive_emitter"
 require "./chime/deduplicator"
 require "./chime/checker"
 require "./chime/budget_config"
@@ -76,8 +77,9 @@ module Chime
     loop_region : LoopRegion? = nil,
     bitrate : Int32? = nil,
     mp3_quality : Int32 = Codec::MP3::DEFAULT_LAME_QUALITY,
+    opus_profile : Codec::Opus::Profile = Codec::Opus::Profile::Music,
   ) : Bytes
-    Codec.encode(buffer, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality)
+    Codec.encode(buffer, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality, opus_profile: opus_profile)
   end
 
   def self.read_bytes(path : String) : Bytes

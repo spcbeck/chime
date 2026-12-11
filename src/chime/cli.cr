@@ -19,13 +19,14 @@ module Chime
       rest = args[1..]
 
       case cmd
-      when "inspect"          then handle_inspect(rest, stdout)
-      when "cook"             then handle_cook(rest, stdout, stdin)
-      when "slice"            then handle_slice(rest, stdout)
-      when "check"            then handle_check(rest, stdout)
-      when "godot-imports"    then handle_godot_imports(rest, stdout)
-      when "godot-randomizer" then handle_godot_randomizer(rest, stdout)
-      when "audit-dups"       then handle_audit_dups(rest, stdout)
+      when "inspect"           then handle_inspect(rest, stdout)
+      when "cook"              then handle_cook(rest, stdout, stdin)
+      when "slice"             then handle_slice(rest, stdout)
+      when "check"             then handle_check(rest, stdout)
+      when "godot-imports"     then handle_godot_imports(rest, stdout)
+      when "godot-randomizer"  then handle_godot_randomizer(rest, stdout)
+      when "godot-interactive" then handle_godot_interactive(rest, stdout)
+      when "audit-dups"        then handle_audit_dups(rest, stdout)
       else
         stderr.puts "Unknown command '#{cmd}'. Run 'chime --help' for usage."
         1
@@ -41,11 +42,12 @@ module Chime
 
         Commands:
           inspect           Inspect container metadata and optional PCM signal metrics
-          cook              Process and encode WAV/OGG/AIFF/MP3 audio with mastering DSP, presets, loop pre-roll, and stdin raw PCM
+          cook              Process and encode WAV/OGG/AIFF/MP3/Opus audio with mastering DSP, presets, loop pre-roll, and stdin raw PCM
           slice             Extract onset-snapped audio stems with fades and optional pitch shifting
           check             Validate audio budgets (CLI or per-glob --config) and Godot 4 .import sidecars
           godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings
           godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files (directory scan or manifest batch mode)
+          godot-interactive Emit Godot 4 AudioStreamInteractive .tres files from YAML/JSON clip and transition manifests
           audit-dups        Detect exact PCM and acoustically equivalent duplicate audio files
         HELP
     end
@@ -106,10 +108,11 @@ module Chime
       parser = OptionParser.new do |opts|
         opts.banner = "Usage: chime cook <input_or_manifest_or_-> [-o <output>] [options]"
         opts.on("-o PATH", "--output PATH", "Output file or directory path") { |v| out_path = v }
-        opts.on("--format FMT", "Output format: ogg, wav, aiff, or mp3") { |v| opts_cfg.format = Format.parse(v) }
-        opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0] (Vorbis quality or MP3 VBR)") { |v| opts_cfg.quality = v.to_f32 }
-        opts.on("--bitrate KBPS", "MP3 CBR bitrate in kbps (8..320; overrides VBR quality)") { |v| opts_cfg.bitrate = v.to_i32 }
+        opts.on("--format FMT", "Output format: ogg, wav, aiff, mp3, or opus") { |v| opts_cfg.format = Format.parse(v) }
+        opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0] (Vorbis, Opus, or MP3 VBR)") { |v| opts_cfg.quality = v.to_f32 }
+        opts.on("--bitrate KBPS", "Target CBR bitrate in kbps (8..320 MP3, 6..510 Opus; overrides VBR quality)") { |v| opts_cfg.bitrate = v.to_i32 }
         opts.on("--mp3-quality N", "LAME MP3 algorithm quality [0..9], lower=slower/higher quality (default: #{Codec::MP3::DEFAULT_LAME_QUALITY})") { |v| opts_cfg.mp3_quality = v.to_i32 }
+        opts.on("--opus-profile PROFILE", "Opus encoding profile: music, voice, or lowdelay (default: music)") { |v| opts_cfg.opus_profile = Codec::Opus::Profile.parse(v) }
         opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32; cli_set << :sample_rate }
         opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32; cli_set << :channels }
@@ -314,9 +317,10 @@ module Chime
         opts.on("--fade-in MS", "Raised-cosine fade-in duration in ms (default: 0)") { |v| fade_in_ms = v.to_f64 }
         opts.on("--fade-out MS", "Raised-cosine fade-out duration in ms (default: 0)") { |v| fade_out_ms = v.to_f64 }
         opts.on("--pitch-semitones ST", "Pitch shift in semitones [-48..48]") { |v| pitch_st = v.to_f64 }
-        opts.on("--format FMT", "Output format: ogg, wav, aiff, or mp3 (default: inferred from -o)") { |v| explicit_format = Format.parse(v) }
+        opts.on("--format FMT", "Output format: ogg, wav, aiff, mp3, or opus (default: inferred from -o)") { |v| explicit_format = Format.parse(v) }
         opts.on("--quality Q", "Lossy VBR quality [-0.1..1.0]") { |v| opts_cfg.quality = v.to_f32 }
-        opts.on("--bitrate KBPS", "MP3 CBR bitrate in kbps (8..320)") { |v| opts_cfg.bitrate = v.to_i32 }
+        opts.on("--bitrate KBPS", "Target CBR bitrate in kbps (8..320 MP3, 6..510 Opus)") { |v| opts_cfg.bitrate = v.to_i32 }
+        opts.on("--opus-profile PROFILE", "Opus encoding profile: music, voice, or lowdelay (default: music)") { |v| opts_cfg.opus_profile = Codec::Opus::Profile.parse(v) }
         opts.on("--bit-depth BITS", "WAV/AIFF bit depth (16, 24, 32)") { |v| opts_cfg.bit_depth = v.to_i32 }
         opts.on("--sample-rate HZ", "Target sample rate") { |v| opts_cfg.sample_rate = v.to_i32 }
         opts.on("--channels N", "Target channel count (1 or 2)") { |v| opts_cfg.channels = v.to_i32 }
@@ -551,6 +555,39 @@ module Chime
       else
         stdout.puts "Emitted #{written.size} AudioStreamRandomizer resource(s):"
         written.each { |path| stdout.puts "  #{path}" }
+      end
+      0
+    end
+
+    private def self.handle_godot_interactive(args : Array(String), stdout : IO) : Int32
+      res_root : String? = nil
+      out_path : String? = nil
+      manifest_path : String? = nil
+      json_output = false
+      help_requested = false
+      positionals = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime godot-interactive <manifest.yml|json> [--res-root <root>] [-o <output.tres>] [--json]"
+        opts.on("--res-root PATH", "Godot project res:// root directory") { |v| res_root = v }
+        opts.on("-o PATH", "--output PATH", "Output .tres path override for single-stream manifests") { |v| out_path = v }
+        opts.on("--manifest PATH", "YAML/JSON manifest defining AudioStreamInteractive clips and transitions") { |v| manifest_path = v }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| positionals.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+
+      mpath = manifest_path || (positionals.size == 1 ? positionals[0] : nil)
+      raise ValidationError.new("chime godot-interactive requires a manifest file path") unless mpath
+
+      report = Godot::InteractiveEmitter.emit_from_manifest(mpath, res_root_override: res_root, output_override: out_path)
+      if json_output
+        stdout.puts report.to_pretty_json
+      else
+        stdout.puts "Processed #{report.total} AudioStreamInteractive resource(s) (#{report.written} written, #{report.unchanged} unchanged):"
+        report.paths.each { |path| stdout.puts "  #{path}" }
       end
       0
     end

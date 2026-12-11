@@ -57,6 +57,7 @@ module Chime
       getter quality : Float64?
       getter bitrate : Int32?
       getter mp3_quality : Int32?
+      getter opus_profile : String?
       getter bit_depth : Int32?
       getter sample_rate : Int32?
       getter channels : Int32?
@@ -123,10 +124,16 @@ module Chime
           raise ValidationError.new("#{context}: quality must be in [-0.1, 1.0] (got #{q})") if q < -0.1 || q > 1.0
         end
         if br = bitrate
-          raise ValidationError.new("#{context}: bitrate must be in [8, 320] kbps (got #{br})") if br < 8 || br > 320
+          is_opus = format.try(&.strip.downcase.lstrip('.')) == "opus"
+          min_kbps = is_opus ? 6 : 8
+          max_kbps = is_opus ? 510 : 320
+          raise ValidationError.new("#{context}: bitrate must be in [#{min_kbps}, #{max_kbps}] kbps (got #{br})") if br < min_kbps || br > max_kbps
         end
         if mq = mp3_quality
           raise ValidationError.new("#{context}: mp3_quality must be in [0, 9] (got #{mq})") if mq < 0 || mq > 9
+        end
+        if op = opus_profile
+          Codec::Opus::Profile.parse(op)
         end
         if bd = bit_depth
           raise ValidationError.new("#{context}: bit_depth must be 16, 24, or 32 (got #{bd})") unless bd.in?(16, 24, 32)
@@ -387,6 +394,8 @@ module Chime
       quality = (entry.quality || d.try(&.quality) || 0.6).to_f32
       bitrate = entry.bitrate || d.try(&.bitrate)
       mp3_quality = entry.mp3_quality || d.try(&.mp3_quality) || Codec::MP3::DEFAULT_LAME_QUALITY
+      opus_profile_str = entry.opus_profile || d.try(&.opus_profile)
+      opus_profile = opus_profile_str ? Codec::Opus::Profile.parse(opus_profile_str) : Codec::Opus::Profile::Music
       bit_depth = entry.bit_depth || d.try(&.bit_depth) || 16
       sample_rate = entry.sample_rate || d.try(&.sample_rate) || p.try(&.sample_rate)
       is_mono = resolve_bool(entry.mono?, d.try(&.mono?), p.try(&.mono?) || false)
@@ -411,6 +420,7 @@ module Chime
         quality: quality,
         bitrate: bitrate,
         mp3_quality: mp3_quality,
+        opus_profile: opus_profile,
         bit_depth: bit_depth,
         sample_rate: sample_rate,
         channels: channels,

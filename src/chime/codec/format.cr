@@ -8,6 +8,8 @@ module Chime
     FLAC
     AIFF
     MP3
+    OPUS
+    QOA
 
     def extension : String
       case self
@@ -16,6 +18,8 @@ module Chime
       in FLAC then ".flac"
       in AIFF then ".aiff"
       in MP3  then ".mp3"
+      in OPUS then ".opus"
+      in QOA  then ".qoa"
       end
     end
 
@@ -26,20 +30,22 @@ module Chime
       in FLAC then "flac"
       in AIFF then "aiff"
       in MP3  then "mp3"
+      in OPUS then "opus"
+      in QOA  then "qoa"
       end
     end
 
     def writable? : Bool
       case self
-      in WAV, OGG, AIFF, MP3 then true
-      in FLAC                then false
+      in WAV, OGG, AIFF, MP3, OPUS then true
+      in FLAC, QOA                 then false
       end
     end
 
     def lossy? : Bool
       case self
-      in OGG, MP3        then true
-      in WAV, FLAC, AIFF then false
+      in OGG, MP3, OPUS, QOA then true
+      in WAV, FLAC, AIFF     then false
       end
     end
 
@@ -58,8 +64,10 @@ module Chime
       when "flac"                then FLAC
       when "aif", "aiff", "aifc" then AIFF
       when "mp3"                 then MP3
+      when "opus"                then OPUS
+      when "qoa"                 then QOA
       else
-        raise ValidationError.new("Unsupported audio format '#{str}' (expected wav, ogg, flac, aiff, or mp3)")
+        raise ValidationError.new("Unsupported audio format '#{str}' (expected wav, ogg, flac, aiff, mp3, opus, or qoa)")
       end
     end
 
@@ -70,6 +78,8 @@ module Chime
       when ".flac"                  then FLAC
       when ".aif", ".aiff", ".aifc" then AIFF
       when ".mp3"                   then MP3
+      when ".opus"                  then OPUS
+      when ".qoa"                   then QOA
       end
     end
 
@@ -81,7 +91,17 @@ module Chime
       if bytes.size >= 12 && bytes[0, 4] == "RIFF".to_slice && bytes[8, 4] == "WAVE".to_slice
         return WAV
       end
+      if bytes.size >= 8 && bytes[0, 4] == "qoaf".to_slice
+        return QOA
+      end
       if bytes.size >= 4 && bytes[0, 4] == "OggS".to_slice
+        if bytes.size >= 28
+          seg_count = bytes[26].to_i32
+          payload_off = 27 + seg_count
+          if bytes.size >= payload_off + 8 && bytes[payload_off, 8] == "OpusHead".to_slice
+            return OPUS
+          end
+        end
         return OGG
       end
       if bytes.size >= 4 && bytes[0, 4] == "fLaC".to_slice

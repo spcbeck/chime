@@ -6,6 +6,7 @@ module Chime
     property quality : Float32
     property bitrate : Int32?
     property mp3_quality : Int32
+    property opus_profile : Codec::Opus::Profile
     property bit_depth : Int32
     property sample_rate : Int32?
     property channels : Int32?
@@ -40,6 +41,7 @@ module Chime
       @quality : Float32 = 0.6_f32,
       @bitrate : Int32? = nil,
       @mp3_quality : Int32 = Codec::MP3::DEFAULT_LAME_QUALITY,
+      @opus_profile : Codec::Opus::Profile = Codec::Opus::Profile::Music,
       @bit_depth : Int32 = 16,
       @sample_rate : Int32? = nil,
       @channels : Int32? = nil,
@@ -323,6 +325,9 @@ module Chime
                   if opts.format.mp3? && !Codec::MP3.decode_supported?
                     warnings << "Skipping post-encode MP3 verification (chime built with -Dwithout_mpg123)"
                     Analyzer.analyze(cooked, loop_region: out_loop)
+                  elsif opts.format.opus? && !Codec::Opus.decode_supported?
+                    warnings << "Skipping post-encode Opus verification (chime built with -Dwithout_opus)"
+                    Analyzer.analyze(cooked, loop_region: out_loop)
                   else
                     encoded_buf = Codec.decode(encoded_bytes, format: opts.format, filename: output_path)
                     if (ceil = opts.ceiling_db) && opts.format.lossy? && opts.auto_headroom?
@@ -420,7 +425,8 @@ module Chime
         dither: options.dither?,
         loop_region: loop_region,
         bitrate: options.bitrate,
-        mp3_quality: options.mp3_quality
+        mp3_quality: options.mp3_quality,
+        opus_profile: options.opus_profile
       )
     end
 
