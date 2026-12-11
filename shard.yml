@@ -10,6 +10,6 @@ targets:
   chime:
     main: src/cli.cr
 
-crystal: ">= 1.14.0"
+crystal: ">= 1.22.0"
 
 license: MIT

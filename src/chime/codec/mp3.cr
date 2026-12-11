@@ -113,7 +113,7 @@ module Chime
           fun mpg123_read(mh : Handle, outmemory : UInt8*, outmemsize : LibC::SizeT, done : LibC::SizeT*) : Int32
         end
 
-        @@mpg123_mutex = Mutex.new
+        @@mpg123_mutex = Sync::Mutex.new
         @@mpg123_initialized = false
 
         private def self.ensure_mpg123_init : Nil

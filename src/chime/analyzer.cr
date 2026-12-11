@@ -190,17 +190,7 @@ module Chime
       samples = buffer.samples
       return {FLOOR_DB, FLOOR_DB, 0_i64} if buffer.frames == 0 || samples.empty?
 
-      peak_lin = 0.0
-      clip_count = 0_i64
-      i = 0
-      len = samples.size
-      while i < len
-        av = samples[i].abs
-        av64 = av.to_f64
-        peak_lin = av64 if av64 > peak_lin
-        clip_count += 1 if av >= CLIP_THRESHOLD
-        i += 1
-      end
+      peak_lin, clip_count = SIMD.scan_peak_and_clips(samples.to_unsafe, samples.size, CLIP_THRESHOLD)
 
       tp_lin = compute_true_peak ? Math.max(peak_lin, compute_true_peak(buffer)) : peak_lin
       {linear_to_db(peak_lin), linear_to_db(tp_lin), clip_count}
@@ -286,14 +276,7 @@ module Chime
 
       if f_idx >= TP_HALF_TAPS && f_idx + (TP_TAPS - 1 - TP_HALF_TAPS) < frames
         base_idx = (f_idx - TP_HALF_TAPS) * channels + ch
-        tap = 0
-        while tap < TP_TAPS
-          smp = samples[base_idx + tap * channels].to_f64
-          acc0 += smp * t0[tap]
-          acc1 += smp * t1[tap]
-          acc2 += smp * t2[tap]
-          tap += 1
-        end
+        acc0, acc1, acc2 = SIMD.fir12_polyphase3_dot(samples.to_unsafe, base_idx, channels, t0, t1, t2)
       else
         tap = 0
         while tap < TP_TAPS

@@ -24,6 +24,7 @@ require "./chime/errors"
 require "./chime/target"
 require "./chime/audit_issue"
 require "./chime/parallel"
+require "./chime/simd"
 require "./chime/audio_buffer"
 require "./chime/codec/codec"
 require "./chime/analyzer"
@@ -52,7 +53,7 @@ require "./chime/manifest"
 module Chime
   VERSION = "0.7.0"
 
-  @@mkdir_mutex = Mutex.new
+  @@mkdir_mutex = Sync::Mutex.new
 
   def self.mkdir_p(path : String) : Nil
     return if path.empty? || path == "." || Dir.exists?(path)

@@ -20,9 +20,8 @@ To build without linking `libmp3lame` (falling back to auto-detected `lame` or `
 ## Build & Test
 
 ```sh
-shards build --release -Dexecution_context
+shards build --release
 crystal spec
-crystal spec -Dexecution_context
 ```
 
 ## CLI Commands

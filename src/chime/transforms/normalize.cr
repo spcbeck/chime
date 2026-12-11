@@ -41,11 +41,7 @@ module Chime
         gain = Analyzer.db_to_linear(gain_db).to_f32
         src = buffer.samples
         dst = Slice(Float32).new(src.size)
-        i = 0
-        while i < src.size
-          dst[i] = src[i] * gain
-          i += 1
-        end
+        SIMD.scale_f32(dst.to_unsafe, src.to_unsafe, src.size, gain)
         AudioBuffer.new(dst, buffer.channels, buffer.sample_rate)
       end
 

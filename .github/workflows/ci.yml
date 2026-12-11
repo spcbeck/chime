@@ -52,13 +52,10 @@ jobs:
         run: ~/.local/bin/ameba --no-color src spec
 
       - name: Build CLI binary
-        run: shards build --no-debug -Dexecution_context
+        run: shards build --no-debug
 
       - name: Run specs
         run: crystal spec
-
-      - name: Run specs (-Dexecution_context)
-        run: crystal spec -Dexecution_context
 
       - name: Run specs (-Dwithout_mpg123)
         run: crystal spec -Dwithout_mpg123

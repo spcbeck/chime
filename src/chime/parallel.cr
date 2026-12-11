@@ -1,9 +1,11 @@
+require "wait_group"
+
 module Chime
   module Parallel
     MAX_DEFAULT_JOBS = 12
-    {% if flag?(:execution_context) %}
+    {% unless flag?(:without_mt) %}
       @@pool : Fiber::ExecutionContext::Parallel? = nil
-      @@pool_mutex = Mutex.new
+      @@pool_mutex = Sync::Mutex.new
 
       private def self.acquire_pool(worker_count : Int32) : Fiber::ExecutionContext::Parallel
         @@pool_mutex.synchronize do
@@ -35,13 +37,13 @@ module Chime
       return [] of R if items.empty?
 
       worker_count = {jobs, items.size}.min
-      {% if flag?(:execution_context) %}
+      {% unless flag?(:without_mt) %}
         if worker_count > 1
           ctx = acquire_pool(worker_count)
           results = Array(Box(R)?).new(items.size, nil)
           errors = Array(Exception?).new(items.size, nil)
           next_idx = Atomic(Int32).new(0)
-          done = Channel(Nil).new(worker_count)
+          wg = WaitGroup.new(worker_count)
 
           worker_count.times do
             ctx.spawn do
@@ -56,12 +58,12 @@ module Chime
                   end
                 end
               ensure
-                done.send(nil)
+                wg.done
               end
             end
           end
 
-          worker_count.times { done.receive }
+          wg.wait
           errors.each { |err| raise err if err }
           return results.map { |box| box ? box.value : raise Error.new("Missing parallel worker result") }
         end
