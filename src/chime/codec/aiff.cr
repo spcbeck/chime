@@ -8,6 +8,7 @@ module Chime
       private SSND_ID = "SSND".to_slice
       private MARK_ID = "MARK".to_slice
       private INST_ID = "INST".to_slice
+      private ANNO_ID = "ANNO".to_slice
 
       private record CommChunk,
         channels : Int32,
@@ -17,7 +18,7 @@ module Chime
         compression : String
 
       def self.inspect(bytes : Bytes, filename : String? = nil) : AudioInfo
-        comm, _, _, loop_region = parse_chunks(bytes)
+        comm, _, _, loop_region, chime_tags = parse_chunks(bytes)
         bytes_per_sample = Math.max(1, (comm.sample_size + 7) // 8)
         frames = comm.frames
         duration_sec = comm.sample_rate > 0 ? (frames.to_f64 / comm.sample_rate.to_f64) : 0.0
@@ -36,12 +37,13 @@ module Chime
           decoded_ram_bytes: decoded_ram_bytes,
           path: filename,
           bitrate_bps: bitrate_bps,
-          loop_region: clamped_loop
+          loop_region: clamped_loop,
+          chime_tags: chime_tags
         )
       end
 
       def self.decode(bytes : Bytes) : AudioBuffer
-        comm, ssnd_offset, ssnd_size, _ = parse_chunks(bytes)
+        comm, ssnd_offset, ssnd_size, _, _ = parse_chunks(bytes)
         bytes_per_sample = (comm.sample_size + 7) // 8
         raise FormatError.new("Unsupported AIFF bit depth: #{comm.sample_size}") if bytes_per_sample < 1
         frame_bytes = comm.channels * bytes_per_sample
@@ -132,6 +134,7 @@ module Chime
         bit_depth : Int32 = 16,
         dither : Bool = false,
         loop_region : LoopRegion? = nil,
+        chime_tags : Hash(String, String)? = nil,
       ) : Nil
         unless bit_depth.in?(16, 24, 32)
           raise ValidationError.new("Unsupported AIFF bit_depth #{bit_depth} (expected 16, 24, or 32)")
@@ -141,9 +144,10 @@ module Chime
         pcm_bytes_i64 = buffer.samples.size.to_i64 * bytes_per_sample.to_i64
         ssnd_chunk_size_i64 = 8_i64 + pcm_bytes_i64
         ssnd_pad = (ssnd_chunk_size_i64 & 1_i64) == 1_i64 ? 1_i64 : 0_i64
-        # FORM body: "AIFF"(4) + COMM(8+18=26) + SSND(8 + 8 + pcm + pad) + optional MARK(8+22=30) + INST(8+20=28)
+        anno_chunk = build_anno_chunk(chime_tags)
+        # FORM body: "AIFF"(4) + COMM(8+18=26) + SSND(8 + 8 + pcm + pad) + optional MARK(8+22=30) + INST(8+20=28) + optional ANNO
         loop_overhead = loop_region ? 58_i64 : 0_i64
-        form_size_i64 = 4_i64 + 26_i64 + 8_i64 + ssnd_chunk_size_i64 + ssnd_pad + loop_overhead
+        form_size_i64 = 4_i64 + 26_i64 + 8_i64 + ssnd_chunk_size_i64 + ssnd_pad + loop_overhead + anno_chunk.size.to_i64
         if form_size_i64 > UInt32::MAX.to_i64
           raise ValidationError.new("AIFF payload (#{form_size_i64} bytes) exceeds 4 GiB FORM limit")
         end
@@ -164,6 +168,8 @@ module Chime
         if lr = loop_region
           write_mark_and_inst(io, buffer, lr)
         end
+
+        io.write(anno_chunk) unless anno_chunk.empty?
 
         # SSND chunk
         io.write("SSND".to_slice)
@@ -242,7 +248,22 @@ module Chime
         io.write_bytes(lo_mant, IO::ByteFormat::BigEndian)
       end
 
-      private def self.parse_chunks(bytes : Bytes) : {CommChunk, Int32, Int32, LoopRegion?}
+      private def self.build_anno_chunk(chime_tags : Hash(String, String)?) : Bytes
+        tags = chime_tags
+        return Bytes.empty if tags.nil? || tags.empty?
+
+        text = ChimeTags.to_comment_text(tags)
+        anno_size = text.bytesize
+        anno_pad = (anno_size & 1) == 1 ? 1 : 0
+        io = IO::Memory.new(8 + anno_size + anno_pad)
+        io.write(ANNO_ID)
+        io.write_bytes(anno_size.to_u32, IO::ByteFormat::BigEndian)
+        io.write(text.to_slice)
+        io.write_byte(0_u8) if anno_pad == 1
+        io.to_slice
+      end
+
+      private def self.parse_chunks(bytes : Bytes) : {CommChunk, Int32, Int32, LoopRegion?, Hash(String, String)?}
         raise FormatError.new("Truncated AIFF header") if bytes.size < 12
         unless bytes[0, 4] == "FORM".to_slice
           raise FormatError.new("Invalid AIFF FORM signature")
@@ -258,6 +279,7 @@ module Chime
         ssnd_size = 0
         markers = {} of Int16 => Int64
         sustain_ids : {Int16, Int16}? = nil
+        chime_tags : Hash(String, String)? = nil
 
         pos = 12
         while pos + 8 <= bytes.size
@@ -313,6 +335,14 @@ module Chime
                 sustain_ids = {beg_id, end_id}
               end
             end
+          when ANNO_ID
+            if chunk_size > 0
+              text = String.new(bytes[pos, chunk_size.to_i32])
+              if parsed_tags = ChimeTags.from_comment_text(text)
+                chime_tags ||= {} of String => String
+                chime_tags.try(&.merge!(parsed_tags))
+              end
+            end
           end
 
           pos += chunk_size.to_i32
@@ -328,7 +358,7 @@ module Chime
                         end
                       end
 
-        {parsed_comm, parsed_ssnd, ssnd_size, loop_region}
+        {parsed_comm, parsed_ssnd, ssnd_size, loop_region, chime_tags}
       end
     end
   end

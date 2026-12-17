@@ -39,13 +39,17 @@ module Chime
       bitrate : Int32? = nil,
       mp3_quality : Int32 = MP3::DEFAULT_LAME_QUALITY,
       opus_profile : Opus::Profile = Opus::Profile::Music,
+      bpm : Float64? = nil,
+      beat_count : Int32? = nil,
+      bar_beats : Int32? = nil,
+      chime_tags : Hash(String, String)? = nil,
     ) : Nil
       case format
-      when .wav?  then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
-      when .ogg?  then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region)
-      when .aiff? then AIFF.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region)
+      when .wav?  then WAV.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region, chime_tags: chime_tags)
+      when .ogg?  then Vorbis.encode(buffer, io, quality: quality, loop_region: loop_region, bpm: bpm, beat_count: beat_count, bar_beats: bar_beats, chime_tags: chime_tags)
+      when .aiff? then AIFF.encode(buffer, io, bit_depth: bit_depth, dither: dither, loop_region: loop_region, chime_tags: chime_tags)
       when .mp3?  then MP3.encode(buffer, io, quality: quality, bitrate: bitrate, mp3_quality: mp3_quality)
-      when .opus? then Opus.encode(buffer, io, quality: quality, bitrate: bitrate, profile: opus_profile, loop_region: loop_region)
+      when .opus? then Opus.encode(buffer, io, quality: quality, bitrate: bitrate, profile: opus_profile, loop_region: loop_region, chime_tags: chime_tags)
       when .flac?, .qoa?
         raise ValidationError.new("Format '#{format.label}' is decode-only; cannot encode to #{format.label}")
       else
@@ -63,9 +67,28 @@ module Chime
       bitrate : Int32? = nil,
       mp3_quality : Int32 = MP3::DEFAULT_LAME_QUALITY,
       opus_profile : Opus::Profile = Opus::Profile::Music,
+      bpm : Float64? = nil,
+      beat_count : Int32? = nil,
+      bar_beats : Int32? = nil,
+      chime_tags : Hash(String, String)? = nil,
     ) : Bytes
       io = IO::Memory.new
-      encode(buffer, io, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality, opus_profile: opus_profile)
+      encode(
+        buffer,
+        io,
+        format: format,
+        quality: quality,
+        bit_depth: bit_depth,
+        dither: dither,
+        loop_region: loop_region,
+        bitrate: bitrate,
+        mp3_quality: mp3_quality,
+        opus_profile: opus_profile,
+        bpm: bpm,
+        beat_count: beat_count,
+        bar_beats: bar_beats,
+        chime_tags: chime_tags
+      )
       io.to_slice
     end
 

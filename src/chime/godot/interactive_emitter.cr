@@ -1,6 +1,7 @@
 require "json"
 require "path"
 require "yaml"
+require "./import_auditor"
 require "./randomizer_emitter"
 
 module Chime
@@ -42,15 +43,17 @@ module Chime
       end
 
       enum ToTime : Int32
-        SamePosition = 0
-        Start        = 1
+        SamePosition     = 0
+        Start            = 1
+        PreviousPosition = 2
 
         def self.parse(str : String) : ToTime
           case str.strip.downcase
-          when "same_position", "same", "0" then SamePosition
-          when "start", "beginning", "1"    then Start
+          when "same_position", "same", "0"                 then SamePosition
+          when "start", "beginning", "1"                    then Start
+          when "previous_position", "previous", "prev", "2" then PreviousPosition
           else
-            raise ValidationError.new("Unsupported to_time '#{str}' (expected same_position or start)")
+            raise ValidationError.new("Unsupported to_time '#{str}' (expected same_position, start, or previous_position)")
           end
         end
       end
@@ -83,6 +86,11 @@ module Chime
         getter stream : String
         getter auto_advance : String?
         getter next_clip : YAML::Any?
+        @[YAML::Field(converter: Chime::YamlFloatConverter)]
+        getter bpm : Float64?
+        getter beat_count : Int32?
+        getter bar_beats : Int32?
+        getter? loop : Bool?
 
         def initialize
           @name = ""
@@ -114,6 +122,9 @@ module Chime
 
         getter output : String?
         getter initial_clip : YAML::Any?
+        @[YAML::Field(converter: Chime::YamlFloatConverter)]
+        getter bpm : Float64?
+        getter bar_beats : Int32?
         getter clips : Array(ClipEntry)
         getter transitions : Array(TransitionEntry)?
 
@@ -128,6 +139,9 @@ module Chime
         getter res_root : String?
         getter output : String?
         getter initial_clip : YAML::Any?
+        @[YAML::Field(converter: Chime::YamlFloatConverter)]
+        getter bpm : Float64?
+        getter bar_beats : Int32?
         getter clips : Array(ClipEntry)?
         getter transitions : Array(TransitionEntry)?
         getter streams : Array(StreamSpec)?
@@ -142,16 +156,28 @@ module Chime
         base_dir : String,
       ) : String
         raise ValidationError.new("AudioStreamInteractive requires at least one clip") if spec.clips.empty?
+        validate_musical_fields(spec.bpm, nil, spec.bar_beats, "interactive stream")
 
         name_to_idx = {} of String => Int32
-        res_paths = [] of String
+        unique_res_paths = [] of String
+        rpath_to_id = {} of String => String
+        clip_res_ids = [] of String
 
         spec.clips.each_with_index do |clip, idx|
           cname = clip.name.strip
           raise ValidationError.new("Clip #{idx} is missing non-empty name") if cname.empty?
           raise ValidationError.new("Duplicate interactive clip name '#{cname}'") if name_to_idx.has_key?(cname)
+          validate_musical_fields(clip.bpm, clip.beat_count, clip.bar_beats, "clip '#{cname}'")
           name_to_idx[cname] = idx
-          res_paths << resolve_stream_res_path(clip.stream, res_root, base_dir)
+
+          rpath = resolve_stream_res_path(clip.stream, res_root, base_dir)
+          res_id = rpath_to_id[rpath]?
+          unless res_id
+            res_id = "#{unique_res_paths.size + 1}_clip"
+            rpath_to_id[rpath] = res_id
+            unique_res_paths << rpath
+          end
+          clip_res_ids << res_id
         end
 
         initial_idx = if ic = spec.initial_clip
@@ -160,11 +186,11 @@ module Chime
                         0
                       end
 
-        load_steps = res_paths.size + 1
+        load_steps = unique_res_paths.size + 1
 
         String.build do |io|
           io << "[gd_resource type=\"AudioStreamInteractive\" load_steps=" << load_steps << " format=3]\n\n"
-          res_paths.each_with_index do |rpath, idx|
+          unique_res_paths.each_with_index do |rpath, idx|
             io << "[ext_resource type=\"AudioStream\" path=\"" << rpath << "\" id=\"" << (idx + 1) << "_clip\"]\n"
           end
           io << "\n[resource]\n"
@@ -172,9 +198,13 @@ module Chime
           io << "initial_clip = " << initial_idx << "\n"
 
           spec.clips.each_with_index do |clip, idx|
+            cname = clip.name.strip
             auto_adv = (raw_aa = clip.auto_advance) ? AutoAdvance.parse(raw_aa) : AutoAdvance::Disabled
-            io << "clip_" << idx << "/name = &\"" << escape_godot_string(clip.name.strip) << "\"\n"
-            io << "clip_" << idx << "/stream = ExtResource(\"" << (idx + 1) << "_clip\")\n"
+            if auto_adv.enabled? && clip.next_clip.nil?
+              raise ValidationError.new("Clip '#{cname}' uses auto_advance=enabled and requires 'next_clip'")
+            end
+            io << "clip_" << idx << "/name = &\"" << escape_godot_string(cname) << "\"\n"
+            io << "clip_" << idx << "/stream = ExtResource(\"" << clip_res_ids[idx] << "\")\n"
             io << "clip_" << idx << "/auto_advance = " << auto_adv.value << "\n"
             if nc = clip.next_clip
               nc_idx = resolve_clip_ref(nc, name_to_idx, spec.clips.size, allow_any: false, field: "clip_#{idx}.next_clip")
@@ -184,10 +214,14 @@ module Chime
 
           transitions = spec.transitions || [] of TransitionEntry
           unless transitions.empty?
+            seen_pairs = Set({Int32, Int32}).new
             io << "_transitions = {\n"
             transitions.each_with_index do |trans, t_idx|
               from_idx = resolve_clip_ref(trans.from, name_to_idx, spec.clips.size, allow_any: true, field: "transitions[#{t_idx}].from")
               to_idx = resolve_clip_ref(trans.to, name_to_idx, spec.clips.size, allow_any: true, field: "transitions[#{t_idx}].to")
+              unless seen_pairs.add?({from_idx, to_idx})
+                raise ValidationError.new("Duplicate transition for pair (#{from_idx}, #{to_idx})")
+              end
               from_time = (raw_ft = trans.from_time) ? FromTime.parse(raw_ft) : FromTime::Immediate
               to_time = (raw_tt = trans.to_time) ? ToTime.parse(raw_tt) : ToTime::Start
               fade_mode = (raw_fm = trans.fade_mode) ? FadeMode.parse(raw_fm) : FadeMode::Automatic
@@ -250,9 +284,7 @@ module Chime
       ) : RandomizerEmitter::BatchReport
         manifest = load_manifest(manifest_path)
         manifest_dir = File.dirname(File.expand_path(manifest_path))
-        root_raw = res_root_override || manifest.res_root
-        raise ValidationError.new("AudioStreamInteractive manifest requires res_root or --res-root") unless root_raw
-        root = Path[root_raw].absolute? ? root_raw : File.expand_path(root_raw, manifest_dir)
+        root = resolve_manifest_res_root(manifest, manifest_dir, res_root_override)
 
         entries = resolve_manifest_entries(manifest, manifest_path, manifest_dir, output_override)
         written = 0
@@ -311,6 +343,255 @@ module Chime
         {clips_count, transitions_count}
       end
 
+      private record ClipDiskMeta,
+        name : String,
+        disk_path : String,
+        exists : Bool,
+        is_tres : Bool,
+        has_import : Bool,
+        import_bpm : Float64?,
+        import_beat_count : Int32?,
+        import_bar_beats : Int32?,
+        import_loop : Bool?,
+        audio_bpm : Float64?,
+        audio_bar_beats : Int32?,
+        audio_loop : Bool
+
+      def self.audit_manifest(
+        manifest_path : String,
+        res_root_override : String? = nil,
+      ) : Array(AuditIssue)
+        manifest = load_manifest(manifest_path)
+        manifest_dir = File.dirname(File.expand_path(manifest_path))
+        root = resolve_manifest_res_root(manifest, manifest_dir, res_root_override)
+
+        entries = resolve_manifest_entries(manifest, manifest_path, manifest_dir, nil)
+        issues = [] of AuditIssue
+        entries.each do |_out_path, spec|
+          audit_stream_spec(spec, root, manifest_dir, issues)
+        end
+        issues
+      end
+
+      private def self.audit_stream_spec(
+        spec : StreamSpec,
+        res_root : String,
+        base_dir : String,
+        issues : Array(AuditIssue),
+      ) : Nil
+        return if spec.clips.empty?
+
+        name_to_idx = {} of String => Int32
+        metas = [] of ClipDiskMeta
+
+        spec.clips.each_with_index do |clip, idx|
+          cname = clip.name.strip
+          name_to_idx[cname] = idx
+          disk_path = resolve_stream_disk_path(clip.stream, res_root, base_dir)
+          exists = File.file?(disk_path)
+          is_tres = File.extname(disk_path).downcase == ".tres"
+
+          unless exists
+            issues << AuditIssue.new(
+              path: disk_path,
+              rule: "chime.interactive.missing_stream",
+              severity: Severity::Error,
+              message: "Interactive clip '#{cname}' references missing stream '#{clip.stream}'"
+            )
+            metas << ClipDiskMeta.new(cname, disk_path, false, is_tres, false, nil, nil, nil, nil, nil, nil, false)
+            next
+          end
+
+          imp_path = "#{disk_path}.import"
+          has_import = File.file?(imp_path)
+          imp_bpm : Float64? = nil
+          imp_bc : Int32? = nil
+          imp_bb : Int32? = nil
+          imp_loop : Bool? = nil
+          if has_import
+            parsed = ImportAuditor.parse(File.read(imp_path))
+            imp_bpm = parsed.param("bpm").try(&.to_f64?)
+            imp_bc = parsed.param("beat_count").try(&.to_i32?)
+            imp_bb = parsed.param("bar_beats").try(&.to_i32?)
+            if lp = parsed.param("loop")
+              imp_loop = (lp == "true")
+            elsif lm = parsed.param("edit/loop_mode")
+              imp_loop = lm.in?("1", "2", "3", "4")
+            end
+          end
+
+          audio_bpm : Float64? = nil
+          audio_bb : Int32? = nil
+          audio_loop = false
+          unless is_tres
+            info = Chime.inspect_file(disk_path)
+            audio_bpm = info.bpm
+            audio_bb = info.bar_beats
+            audio_loop = !info.loop_region.nil? || Chime.loop_asset?(disk_path, info)
+          end
+
+          meta = ClipDiskMeta.new(cname, disk_path, true, is_tres, has_import, imp_bpm, imp_bc, imp_bb, imp_loop, audio_bpm, audio_bb, audio_loop)
+          metas << meta
+
+          eff_loop = imp_loop.nil? ? audio_loop : imp_loop
+          auto_adv = (raw_aa = clip.auto_advance) ? AutoAdvance.parse(raw_aa) : AutoAdvance::Disabled
+          if (auto_adv.enabled? || auto_adv.return_to_hold?) && eff_loop
+            issues << AuditIssue.new(
+              path: disk_path,
+              rule: "chime.interactive.auto_advance_on_loop",
+              severity: Severity::Warning,
+              message: "Clip '#{cname}' enables auto_advance=#{raw_aa} on a looping stream (Godot may never advance past loop)"
+            )
+          end
+
+          expected_bpm = clip.bpm || spec.bpm
+          if exp_b = expected_bpm
+            actual_b = has_import ? (imp_bpm || 0.0) : (audio_bpm || 0.0)
+            if !is_tres && (actual_b <= 0.0 || (actual_b - exp_b).abs > 0.05)
+              target_file = has_import ? imp_path : disk_path
+              issues << AuditIssue.new(
+                path: target_file,
+                rule: "chime.interactive.import_bpm_mismatch",
+                severity: Severity::Error,
+                message: "Clip '#{cname}' expects bpm=#{exp_b}, but '#{target_file}' has bpm=#{actual_b}"
+              )
+            end
+          elsif has_import && (ab = audio_bpm) && (imp_bpm.nil? || imp_bpm <= 0.0)
+            issues << AuditIssue.new(
+              path: imp_path,
+              rule: "chime.interactive.import_bpm_unset",
+              severity: Severity::Warning,
+              message: "Clip '#{cname}' OGG carries BPM=#{ab}, but '#{imp_path}' has bpm=#{imp_bpm || "unset"} (run chime godot-imports)"
+            )
+          end
+
+          expected_bb = clip.bar_beats || spec.bar_beats
+          if (exp_bb = expected_bb) && has_import && !is_tres
+            actual_bb = imp_bb || 4
+            if actual_bb != exp_bb
+              issues << AuditIssue.new(
+                path: imp_path,
+                rule: "chime.interactive.import_bar_beats_mismatch",
+                severity: Severity::Warning,
+                message: "Clip '#{cname}' expects bar_beats=#{exp_bb}, but '#{imp_path}' has bar_beats=#{imp_bb || "unset"}"
+              )
+            end
+          end
+
+          if !(exp_loop = clip.loop?).nil? && has_import && !is_tres
+            if imp_loop != exp_loop
+              issues << AuditIssue.new(
+                path: imp_path,
+                rule: "chime.interactive.import_loop_mismatch",
+                severity: Severity::Warning,
+                message: "Clip '#{cname}' expects loop=#{exp_loop}, but '#{imp_path}' has loop=#{imp_loop}"
+              )
+            end
+          end
+        end
+
+        transitions = spec.transitions || [] of TransitionEntry
+        return if transitions.empty?
+
+        explicit_pairs = Set({Int32, Int32}).new
+        filler_indices = Set(Int32).new
+        referenced_non_filler = Set(Int32).new
+        initial_idx = (ic = spec.initial_clip) ? resolve_clip_ref(ic, name_to_idx, spec.clips.size, allow_any: false, field: "initial_clip") : 0
+        referenced_non_filler << initial_idx
+
+        parsed_transitions = transitions.map_with_index do |trans, t_idx|
+          f_idx = resolve_clip_ref(trans.from, name_to_idx, spec.clips.size, allow_any: true, field: "transitions[#{t_idx}].from")
+          t_i = resolve_clip_ref(trans.to, name_to_idx, spec.clips.size, allow_any: true, field: "transitions[#{t_idx}].to")
+          ft = (raw_ft = trans.from_time) ? FromTime.parse(raw_ft) : FromTime::Immediate
+          fm = (raw_fm = trans.fade_mode) ? FadeMode.parse(raw_fm) : FadeMode::Automatic
+          fb = trans.fade_beats || 1.0
+          explicit_pairs << {f_idx, t_i} if f_idx >= 0 && t_i >= 0
+          referenced_non_filler << f_idx if f_idx >= 0
+          referenced_non_filler << t_i if t_i >= 0
+          if fc = trans.filler_clip
+            filler_indices << resolve_clip_ref(fc, name_to_idx, spec.clips.size, allow_any: false, field: "transitions[#{t_idx}].filler_clip")
+          end
+          {f_idx, t_i, ft, fm, fb}
+        end
+
+        filler_only = filler_indices.reject { |idx| referenced_non_filler.includes?(idx) }.to_set
+        reported_missing_bpm = Set(Int32).new
+
+        parsed_transitions.each do |(f_idx, t_i, ft, fm, fb)|
+          uses_beat = ft.next_beat? || ft.next_bar? || (fb > 0.0 && !fm.disabled?)
+          next unless uses_beat
+
+          src_indices = if f_idx >= 0
+                          [f_idx]
+                        else
+                          (0...metas.size).reject do |c_idx|
+                            filler_only.includes?(c_idx) || (t_i >= 0 && explicit_pairs.includes?({c_idx, t_i}))
+                          end
+                        end
+
+          src_indices.each do |c_idx|
+            meta = metas[c_idx]
+            next if !meta.exists || meta.is_tres
+            eff_bpm = meta.has_import ? (meta.import_bpm || 0.0) : (meta.audio_bpm || 0.0)
+            if eff_bpm <= 0.0 && reported_missing_bpm.add?(c_idx)
+              target_file = meta.has_import ? "#{meta.disk_path}.import" : meta.disk_path
+              issues << AuditIssue.new(
+                path: target_file,
+                rule: "chime.interactive.missing_bpm",
+                severity: Severity::Error,
+                message: "Clip '#{meta.name}' participates in beat/bar-synced transition (#{ft.to_s.downcase}, fade_beats=#{fb}) but '#{target_file}' has bpm=0"
+              )
+            end
+            if ft.next_bar?
+              eff_bb = meta.import_bar_beats || meta.audio_bar_beats || 4
+              if eff_bb < 2
+                issues << AuditIssue.new(
+                  path: meta.has_import ? "#{meta.disk_path}.import" : meta.disk_path,
+                  rule: "chime.interactive.invalid_bar_beats",
+                  severity: Severity::Error,
+                  message: "Clip '#{meta.name}' uses from_time=next_bar with invalid bar_beats=#{eff_bb}"
+                )
+              end
+            end
+          end
+        end
+      end
+
+      private def self.validate_musical_fields(bpm : Float64?, beat_count : Int32?, bar_beats : Int32?, context : String) : Nil
+        if b = bpm
+          raise ValidationError.new("#{context}: bpm must be > 0 (got #{b})") unless b.finite? && b > 0.0
+        end
+        if bc = beat_count
+          raise ValidationError.new("#{context}: beat_count must be > 0 (got #{bc})") unless bc > 0
+        end
+        if bb = bar_beats
+          raise ValidationError.new("#{context}: bar_beats must be >= 2 (got #{bb})") unless bb >= 2
+        end
+      end
+
+      private def self.resolve_stream_disk_path(raw_stream : String, res_root : String, base_dir : String) : String
+        trimmed = raw_stream.strip
+        if trimmed.starts_with?("res://")
+          File.expand_path(trimmed["res://".size..], res_root)
+        else
+          File.expand_path(trimmed, base_dir)
+        end
+      end
+
+      private def self.resolve_manifest_res_root(
+        manifest : InteractiveManifest,
+        manifest_dir : String,
+        res_root_override : String?,
+      ) : String
+        if ov = res_root_override
+          File.expand_path(ov)
+        elsif rr = manifest.res_root
+          File.expand_path(rr, manifest_dir)
+        else
+          raise ValidationError.new("AudioStreamInteractive manifest requires res_root or --res-root")
+        end
+      end
+
       private def self.resolve_manifest_entries(
         manifest : InteractiveManifest,
         manifest_path : String,
@@ -341,6 +622,8 @@ module Chime
         StreamSpec.from_yaml({
           "output"       => manifest.output,
           "initial_clip" => manifest.initial_clip,
+          "bpm"          => manifest.bpm,
+          "bar_beats"    => manifest.bar_beats,
           "clips"        => clips,
           "transitions"  => manifest.transitions,
         }.to_yaml)

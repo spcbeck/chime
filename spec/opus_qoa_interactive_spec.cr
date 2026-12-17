@@ -283,4 +283,207 @@ describe "Phase 4: Opus codec, QOA decoder, and Godot AudioStreamInteractive" do
       JSON.parse(stdout_io.to_s)["unchanged"].as_i.should eq(1)
     end
   end
+
+  it "supports previous_position transitions, ext_resource deduplication, BPM/loop import sync, intro+loop crossfade, and beat-sync manifest auditing" do
+    with_temp_dir do |dir|
+      res_root = File.join(dir, "game")
+      audio_dir = File.join(res_root, "audio")
+      FileUtils.mkdir_p(audio_dir)
+
+      # 1. Cook an intro + loop WAV (1s intro + 2s body + 0.25s tail = 3.25s @ 44.1kHz, 120 BPM => 4-beat body = 2.0s)
+      sr = 44100
+      intro_loop_wav = File.join(dir, "raw_intro_loop.wav")
+      raw_buf = Chime::AudioBuffer.sine((sr * 3.25).round.to_i32, sr, 2, 220.0, 0.35_f32)
+      Chime.write(
+        intro_loop_wav,
+        raw_buf,
+        format: Chime::Format::WAV,
+        loop_region: Chime::LoopRegion.new(sr.to_i64, raw_buf.frames.to_i64)
+      )
+
+      explore_ogg = File.join(audio_dir, "explore_loop.ogg")
+      combat_ogg = File.join(audio_dir, "combat_loop.ogg")
+      sting_ogg = File.join(audio_dir, "combat_sting.ogg")
+
+      cook_res = Chime::Cooker.cook_file(
+        intro_loop_wav,
+        explore_ogg,
+        Chime::CookOptions.new(
+          format: Chime::Format::OGG,
+          loop_crossfade_ms: 250.0,
+          target_lufs: -16.0,
+          bpm: 120.0,
+          bar_beats: 4
+        )
+      )
+      cook_res.info.bpm.should eq(120.0)
+      cook_res.info.beat_count.should eq(4) # 2.0s loop body @ 120 BPM = 4 beats
+      cook_res.info.bar_beats.should eq(4)
+      lr = cook_res.info.loop_region.not_nil!
+      lr.start_frame.should eq(sr.to_i64)
+      lr.end_frame.should eq(cook_res.info.frames)
+
+      # Combat loop at 120 BPM (2.0s exact = 4 beats)
+      combat_wav = File.join(dir, "raw_combat.wav")
+      Chime.write(combat_wav, Chime::AudioBuffer.sine(sr * 2, sr, 2, 330.0, 0.3_f32), format: Chime::Format::WAV)
+      stdout_io = IO::Memory.new
+      Chime::CLI.run(["cook", combat_wav, "-o", combat_ogg, "--format", "ogg", "--bpm", "120", "--bar-beats", "4", "--json"], stdout_io).should eq(0)
+
+      # Short non-looping filler stinger without BPM
+      Chime.write(sting_ogg, Chime::AudioBuffer.sine(sr // 2, sr, 2, 660.0, 0.25_f32), format: Chime::Format::OGG)
+
+      # Create initial Godot .import sidecars with bpm=0 (default Godot import)
+      [explore_ogg, combat_ogg, sting_ogg].each do |path|
+        File.write("#{path}.import", <<-IMPORT)
+          [remap]
+          importer="oggvorbisstr"
+
+          [params]
+          loop=false
+          loop_offset=0
+          bpm=0
+          beat_count=0
+          bar_beats=4
+          IMPORT
+      end
+
+      manifest_path = File.join(audio_dir, "music.interactive.yml")
+      File.write(manifest_path, <<-YAML)
+          res_root: #{res_root}
+          output: #{File.join(audio_dir, "music_interactive.tres")}
+          initial_clip: explore
+          clips:
+            - name: explore
+              stream: explore_loop.ogg
+              bpm: 120
+              bar_beats: 4
+            - name: explore_alt
+              stream: explore_loop.ogg
+              bpm: 120
+            - name: combat
+              stream: combat_loop.ogg
+              bpm: 120
+              bar_beats: 4
+            - name: sting
+              stream: combat_sting.ogg
+          transitions:
+            - from: explore
+              to: combat
+              from_time: next_bar
+              to_time: start
+              fade_mode: cross
+              fade_beats: 2.0
+              filler_clip: sting
+              hold_previous: true
+            - from: combat
+              to: explore
+              from_time: next_beat
+              to_time: previous_position
+              fade_mode: cross
+              fade_beats: 2.0
+            - from: any
+              to: any
+              from_time: next_beat
+              to_time: start
+              fade_mode: cross
+              fade_beats: 1.0
+        YAML
+
+      # Before godot-imports sync, --check catches bpm=0 in .ogg.import
+      stdout_io.clear
+      Chime::CLI.run(["godot-interactive", manifest_path, "--check", "--json"], stdout_io).should eq(2)
+      check_json = JSON.parse(stdout_io.to_s)
+      check_json["passed"].as_bool.should be_false
+      rules = check_json["issues"].as_a.map(&.["rule"].as_s)
+      rules.should contain("chime.interactive.missing_bpm")
+
+      # ImportAuditor also detects beat_metadata_mismatch and loop_offset_mismatch before sync
+      audit_issues = Chime::Godot::ImportAuditor.audit(explore_ogg, Chime.inspect_file(explore_ogg))
+      audit_rules = audit_issues.map(&.rule)
+      audit_rules.should contain("godot4.loop_disabled")
+      audit_rules.should contain("godot4.loop_offset_mismatch")
+      audit_rules.should contain("godot4.beat_metadata_mismatch")
+
+      # Run godot-imports to sync loop, loop_offset, bpm, beat_count, bar_beats
+      enf_rep = Chime::Godot::ImportEnforcer.run([audio_dir])
+      enf_rep.passed?.should be_true
+      explore_imp = File.read("#{explore_ogg}.import")
+      explore_imp.should contain("loop=true")
+      explore_imp.should contain("loop_offset=1")
+      explore_imp.should contain("bpm=120")
+      explore_imp.should contain("beat_count=4")
+      explore_imp.should contain("bar_beats=4")
+
+      # Now interactive --check --strict passes cleanly (and filler-only sting needs no BPM),
+      # including when --res-root is passed as a relative path from CWD while the manifest sits in a subdirectory.
+      subdir = File.join(res_root, "tools", "audio")
+      FileUtils.mkdir_p(subdir)
+      sub_manifest = File.join(subdir, "sub.interactive.yml")
+      File.write(sub_manifest, <<-YAML)
+          initial_clip: explore
+          clips:
+            - name: explore
+              stream: res://audio/explore_loop.ogg
+              bpm: 120
+            - name: combat
+              stream: res://audio/combat_loop.ogg
+              bpm: 120
+          transitions:
+            - from: explore
+              to: combat
+              from_time: next_beat
+              to_time: start
+              fade_beats: 1.0
+        YAML
+      Dir.cd(res_root) do
+        stdout_io.clear
+        Chime::CLI.run(["godot-interactive", sub_manifest, "--res-root", ".", "--check", "--strict", "--json"], stdout_io).should eq(0)
+      end
+
+      stdout_io.clear
+      Chime::CLI.run(["godot-interactive", manifest_path, "--check", "--strict", "--json"], stdout_io).should eq(0)
+
+      # Emit .tres and verify deduplicated ext_resources + previous_position (to_time=2)
+      stdout_io.clear
+      Chime::CLI.run(["godot-interactive", manifest_path, "--json"], stdout_io).should eq(0)
+      tres = File.read(File.join(audio_dir, "music_interactive.tres"))
+      tres.should contain("[gd_resource type=\"AudioStreamInteractive\" load_steps=4 format=3]")
+      tres.should contain("clip_count = 4")
+      tres.should contain("\"to_time\": 2")
+      tres.scan("res://audio/explore_loop.ogg").size.should eq(1)
+
+      # Rejects auto_advance=enabled without next_clip and duplicate transitions
+      bad_manifest = File.join(audio_dir, "bad.interactive.yml")
+      File.write(bad_manifest, <<-YAML)
+          res_root: #{res_root}
+          clips:
+            - name: a
+              stream: combat_loop.ogg
+              auto_advance: enabled
+        YAML
+      expect_raises(Chime::ValidationError, /next_clip/) do
+        Chime::Godot::InteractiveEmitter.emit_from_manifest(bad_manifest)
+      end
+
+      dup_manifest = File.join(audio_dir, "dup.interactive.yml")
+      File.write(dup_manifest, <<-YAML)
+          res_root: #{res_root}
+          clips:
+            - name: a
+              stream: combat_loop.ogg
+            - name: b
+              stream: explore_loop.ogg
+          transitions:
+            - from: a
+              to: b
+              fade_beats: 1.0
+            - from: a
+              to: b
+              fade_beats: 2.0
+        YAML
+      expect_raises(Chime::ValidationError, /Duplicate transition/) do
+        Chime::Godot::InteractiveEmitter.emit_from_manifest(dup_manifest)
+      end
+    end
+  end
 end

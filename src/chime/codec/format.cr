@@ -203,6 +203,48 @@ module Chime
     end
   end
 
+  # Lightweight `CHIME_*` metadata tags embedded across WAV, OGG Vorbis, Opus, and AIFF containers.
+  module ChimeTags
+    LOOP_COOKED = "CHIME_LOOP_COOKED"
+    LIMITED     = "CHIME_LIMITED"
+    CEILING_DB  = "CHIME_CEILING_DB"
+
+    def self.from_vorbis_tags(tags : Enumerable(String)) : Hash(String, String)?
+      result = {} of String => String
+      tags.each do |tag|
+        if eq_idx = tag.index('=')
+          key = tag[0...eq_idx].strip.upcase
+          next unless key.starts_with?("CHIME_")
+          val = tag[(eq_idx + 1)..].strip
+          result[key] = val unless val.empty?
+        end
+      end
+      result.empty? ? nil : result
+    end
+
+    def self.from_comment_text(text : String) : Hash(String, String)?
+      cleaned = text.delete('\0').strip
+      return if cleaned.empty?
+
+      result = {} of String => String
+      cleaned.split(/[;\n]+/) do |part|
+        token = part.strip
+        next if token.empty?
+        if eq_idx = token.index('=')
+          key = token[0...eq_idx].strip.upcase
+          next unless key.starts_with?("CHIME_")
+          val = token[(eq_idx + 1)..].strip
+          result[key] = val unless val.empty?
+        end
+      end
+      result.empty? ? nil : result
+    end
+
+    def self.to_comment_text(tags : Hash(String, String)) : String
+      tags.keys.sort!.map { |key| "#{key}=#{tags[key]}" }.join(";")
+    end
+  end
+
   # Header-level metadata returned by `Chime.inspect_file` and `Codec.inspect`.
   struct AudioInfo
     include JSON::Serializable
@@ -218,6 +260,14 @@ module Chime
     getter file_size : Int64
     getter decoded_ram_bytes : Int64
     getter loop_region : LoopRegion?
+    @[JSON::Field(emit_null: false)]
+    getter bpm : Float64?
+    @[JSON::Field(emit_null: false)]
+    getter beat_count : Int32?
+    @[JSON::Field(emit_null: false)]
+    getter bar_beats : Int32?
+    @[JSON::Field(emit_null: false)]
+    getter chime_tags : Hash(String, String)?
 
     def initialize(
       @format : Format,
@@ -231,7 +281,23 @@ module Chime
       @path : String? = nil,
       @bitrate_bps : Int64? = nil,
       @loop_region : LoopRegion? = nil,
+      @bpm : Float64? = nil,
+      @beat_count : Int32? = nil,
+      @bar_beats : Int32? = nil,
+      @chime_tags : Hash(String, String)? = nil,
     )
+    end
+
+    def chime_loop_cooked? : Bool
+      @chime_tags.try(&.[ChimeTags::LOOP_COOKED]?) == "1"
+    end
+
+    def chime_limited? : Bool
+      @chime_tags.try(&.[ChimeTags::LIMITED]?) == "1"
+    end
+
+    def chime_ceiling_db : Float64?
+      @chime_tags.try(&.[ChimeTags::CEILING_DB]?).try(&.to_f64?)
     end
   end
 end

@@ -6,6 +6,9 @@ module Chime
       private FMT_ID  = "fmt ".to_slice
       private DATA_ID = "data".to_slice
       private SMPL_ID = "smpl".to_slice
+      private LIST_ID = "LIST".to_slice
+      private INFO_ID = "INFO".to_slice
+      private ICMT_ID = "ICMT".to_slice
 
       private record FmtChunk,
         format_tag : UInt16,
@@ -16,7 +19,7 @@ module Chime
         bits_per_sample : Int32
 
       def self.inspect(bytes : Bytes, filename : String? = nil) : AudioInfo
-        fmt, data_size, raw_loop = parse_headers(bytes)
+        fmt, data_size, raw_loop, chime_tags = parse_headers(bytes)
         bytes_per_sample = Math.max(1, fmt.bits_per_sample // 8)
         frame_bytes = fmt.channels * bytes_per_sample
         frames = frame_bytes > 0 ? (data_size.to_i64 // frame_bytes.to_i64) : 0_i64
@@ -36,12 +39,13 @@ module Chime
           decoded_ram_bytes: decoded_ram_bytes,
           path: filename,
           bitrate_bps: bitrate_bps,
-          loop_region: loop_region
+          loop_region: loop_region,
+          chime_tags: chime_tags
         )
       end
 
       def self.decode(bytes : Bytes) : AudioBuffer
-        fmt, data_offset, data_size, _ = parse_headers_with_offset(bytes)
+        fmt, data_offset, data_size, _, _ = parse_headers_with_offset(bytes)
         bytes_per_sample = fmt.bits_per_sample // 8
         raise FormatError.new("Unsupported WAV bit depth: #{fmt.bits_per_sample}") if bytes_per_sample < 1
         frame_bytes = fmt.channels * bytes_per_sample
@@ -111,6 +115,7 @@ module Chime
         bit_depth : Int32 = 16,
         dither : Bool = false,
         loop_region : LoopRegion? = nil,
+        chime_tags : Hash(String, String)? = nil,
       ) : Nil
         unless bit_depth.in?(16, 24, 32)
           raise ValidationError.new("Unsupported WAV bit_depth #{bit_depth} (expected 16, 24, or 32)")
@@ -123,8 +128,10 @@ module Chime
         block_align = channels * bytes_per_sample
         byte_rate = sample_rate * block_align.to_u32
         data_bytes_i64 = buffer.samples.size.to_i64 * bytes_per_sample.to_i64
-        pad_byte = (loop_region && (data_bytes_i64 & 1_i64) == 1_i64) ? 1_i64 : 0_i64
-        header_overhead = (bit_depth == 32 ? 48_i64 : 36_i64) + (loop_region ? 68_i64 + pad_byte : 0_i64)
+        list_chunk = build_list_info_chunk(chime_tags)
+        has_trailing = !loop_region.nil? || !list_chunk.empty?
+        pad_byte = (has_trailing && (data_bytes_i64 & 1_i64) == 1_i64) ? 1_i64 : 0_i64
+        header_overhead = (bit_depth == 32 ? 48_i64 : 36_i64) + pad_byte + (loop_region ? 68_i64 : 0_i64) + list_chunk.size.to_i64
         if data_bytes_i64 > UInt32::MAX.to_i64 - header_overhead
           raise ValidationError.new("WAV payload (#{data_bytes_i64} bytes) exceeds 4 GiB RIFF limit")
         end
@@ -163,10 +170,31 @@ module Chime
           seed: PCM.tpdf_seed(buffer)
         )
 
+        io.write_byte(0_u8) if pad_byte == 1_i64
         if lr = loop_region
-          io.write_byte(0_u8) if pad_byte == 1_i64
           write_smpl_chunk(io, buffer, lr)
         end
+        io.write(list_chunk) unless list_chunk.empty?
+      end
+
+      private def self.build_list_info_chunk(chime_tags : Hash(String, String)?) : Bytes
+        tags = chime_tags
+        return Bytes.empty if tags.nil? || tags.empty?
+
+        text = "#{ChimeTags.to_comment_text(tags)}\0"
+        icmt_size = text.bytesize
+        icmt_pad = (icmt_size & 1) == 1 ? 1 : 0
+        list_body_size = 4 + 8 + icmt_size + icmt_pad
+
+        io = IO::Memory.new(8 + list_body_size)
+        io.write(LIST_ID)
+        io.write_bytes(list_body_size.to_u32, IO::ByteFormat::LittleEndian)
+        io.write(INFO_ID)
+        io.write(ICMT_ID)
+        io.write_bytes(icmt_size.to_u32, IO::ByteFormat::LittleEndian)
+        io.write(text.to_slice)
+        io.write_byte(0_u8) if icmt_pad == 1
+        io.to_slice
       end
 
       private def self.write_smpl_chunk(io : IO, buffer : AudioBuffer, lr : LoopRegion) : Nil
@@ -196,12 +224,12 @@ module Chime
         io.write_bytes(0_u32, IO::ByteFormat::LittleEndian) # dwPlayCount (infinite)
       end
 
-      private def self.parse_headers(bytes : Bytes) : {FmtChunk, Int32, LoopRegion?}
-        fmt, _, data_size, loop_region = parse_headers_with_offset(bytes)
-        {fmt, data_size, loop_region}
+      private def self.parse_headers(bytes : Bytes) : {FmtChunk, Int32, LoopRegion?, Hash(String, String)?}
+        fmt, _, data_size, loop_region, chime_tags = parse_headers_with_offset(bytes)
+        {fmt, data_size, loop_region, chime_tags}
       end
 
-      private def self.parse_headers_with_offset(bytes : Bytes) : {FmtChunk, Int32, Int32, LoopRegion?}
+      private def self.parse_headers_with_offset(bytes : Bytes) : {FmtChunk, Int32, Int32, LoopRegion?, Hash(String, String)?}
         raise FormatError.new("Truncated WAV header") if bytes.size < 12
         unless bytes[0, 4] == "RIFF".to_slice && bytes[8, 4] == "WAVE".to_slice
           raise FormatError.new("Invalid RIFF/WAVE signature")
@@ -211,6 +239,7 @@ module Chime
         data_offset : Int32? = nil
         data_size = 0
         loop_region : LoopRegion? = nil
+        chime_tags : Hash(String, String)? = nil
 
         pos = 12
         while pos + 8 <= bytes.size
@@ -252,6 +281,26 @@ module Chime
                 end
               end
             end
+          when LIST_ID
+            if chunk_size >= 4 && bytes[pos, 4] == INFO_ID
+              sub_pos = pos + 4
+              list_end = pos + chunk_size.to_i32
+              while sub_pos + 8 <= list_end
+                sub_id = bytes[sub_pos, 4]
+                sub_size = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[sub_pos + 4, 4]).to_i64
+                sub_pos += 8
+                break if sub_size < 0 || sub_pos.to_i64 + sub_size > list_end.to_i64
+                if sub_id == ICMT_ID && sub_size > 0
+                  text = String.new(bytes[sub_pos, sub_size.to_i32])
+                  if parsed_tags = ChimeTags.from_comment_text(text)
+                    chime_tags ||= {} of String => String
+                    chime_tags.try(&.merge!(parsed_tags))
+                  end
+                end
+                sub_pos += sub_size.to_i32
+                sub_pos += 1 if (sub_size & 1) == 1 && sub_pos < list_end
+              end
+            end
           end
 
           pos += chunk_size.to_i32
@@ -260,7 +309,7 @@ module Chime
 
         parsed_fmt = fmt || raise FormatError.new("WAV file missing 'fmt ' chunk")
         parsed_offset = data_offset || raise FormatError.new("WAV file missing 'data' chunk")
-        {parsed_fmt, parsed_offset, data_size, loop_region}
+        {parsed_fmt, parsed_offset, data_size, loop_region, chime_tags}
       end
     end
   end

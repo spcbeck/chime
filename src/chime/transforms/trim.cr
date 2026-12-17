@@ -81,6 +81,89 @@ module Chime
 
         AudioBuffer.new(dst, channels, buffer.sample_rate)
       end
+
+      def self.resolve_range_frames(
+        buffer : AudioBuffer,
+        start_sec : Float64? = nil,
+        duration_sec : Float64? = nil,
+        end_sec : Float64? = nil,
+      ) : {Int32, Int32}
+        if !duration_sec.nil? && !end_sec.nil?
+          raise ValidationError.new("Cannot specify both duration_sec and end_sec")
+        end
+
+        if s_sec = start_sec
+          raise ValidationError.new("start_sec must be >= 0 (got #{s_sec})") unless s_sec.finite? && s_sec >= 0.0
+        end
+        if dur = duration_sec
+          raise ValidationError.new("duration_sec must be > 0 (got #{dur})") unless dur.finite? && dur > 0.0
+        end
+        if e_sec = end_sec
+          raise ValidationError.new("end_sec must be > 0 (got #{e_sec})") unless e_sec.finite? && e_sec > 0.0
+          if s_sec = start_sec
+            if e_sec <= s_sec
+              raise ValidationError.new("end_sec (#{e_sec}) must be > start_sec (#{s_sec})")
+            end
+          end
+        end
+
+        frames = buffer.frames
+        if frames == 0
+          if (s_sec = start_sec) && s_sec > 0.0
+            raise ValidationError.new("Start time #{s_sec}s exceeds empty audio buffer")
+          end
+          return {0, 0}
+        end
+
+        sr = buffer.sample_rate.to_f64
+        start_f = start_sec ? (start_sec * sr).round.to_i32 : 0
+        if start_f >= frames
+          raise ValidationError.new("Start time #{start_sec}s (frame #{start_f}) exceeds audio duration #{buffer.duration.round(3)}s (#{frames} frames)")
+        end
+
+        end_f = if dur = duration_sec
+                  dur_frames = Math.max(1, (dur * sr).round.to_i32)
+                  Math.min(frames, start_f + dur_frames)
+                elsif e_sec = end_sec
+                  target_end = Math.min(frames, (e_sec * sr).round.to_i32)
+                  if target_end <= start_f
+                    raise ValidationError.new("End time #{e_sec}s produces an empty range starting at #{start_sec || 0.0}s")
+                  end
+                  target_end
+                else
+                  frames
+                end
+
+        {start_f, end_f}
+      end
+
+      def self.extract_range(
+        buffer : AudioBuffer,
+        start_sec : Float64? = nil,
+        duration_sec : Float64? = nil,
+        end_sec : Float64? = nil,
+      ) : AudioBuffer
+        start_f, end_f = resolve_range_frames(
+          buffer,
+          start_sec: start_sec,
+          duration_sec: duration_sec,
+          end_sec: end_sec
+        )
+        slice_frames(buffer, start_f, end_f)
+      end
+
+      def self.slice_frames(buffer : AudioBuffer, start_frame : Int32, end_frame : Int32) : AudioBuffer
+        frames = buffer.frames
+        channels = buffer.channels
+        s_f = start_frame.clamp(0, frames)
+        e_f = end_frame.clamp(s_f, frames)
+        out_frames = e_f - s_f
+        dst = Slice(Float32).new(out_frames * channels)
+        if out_frames > 0
+          buffer.samples[s_f * channels, out_frames * channels].copy_to(dst)
+        end
+        AudioBuffer.new(dst, channels, buffer.sample_rate)
+      end
     end
   end
 end

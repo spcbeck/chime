@@ -46,6 +46,8 @@ module Chime
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_loop_seam_db : Float64?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter max_loop_seam_rms_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_lra_lu : Float64?
 
       def initialize
@@ -110,6 +112,7 @@ module Chime
         cfg.forbid_fake_stereo = (@forbid_fake_stereo == true) unless @forbid_fake_stereo.nil?
         cfg.min_stereo_correlation = @min_stereo_correlation unless @min_stereo_correlation.nil?
         cfg.max_loop_seam_db = @max_loop_seam_db unless @max_loop_seam_db.nil?
+        cfg.max_loop_seam_rms_db = @max_loop_seam_rms_db unless @max_loop_seam_rms_db.nil?
         cfg.max_lra_lu = @max_lra_lu unless @max_lra_lu.nil?
         cfg.loop_globs = @loop_globs unless @loop_globs.nil?
         if t = @target
@@ -205,6 +208,7 @@ module Chime
         eff.forbid_fake_stereo = cli.forbid_fake_stereo? if cli_set.includes?(:forbid_fake_stereo)
         eff.min_stereo_correlation = cli.min_stereo_correlation if cli_set.includes?(:min_phase_correlation)
         eff.max_loop_seam_db = cli.max_loop_seam_db if cli_set.includes?(:max_loop_seam)
+        eff.max_loop_seam_rms_db = cli.max_loop_seam_rms_db if cli_set.includes?(:max_loop_seam_rms)
         eff.max_lra_lu = cli.max_lra_lu if cli_set.includes?(:max_lra)
         eff.loop_globs = cli.loop_globs if cli_set.includes?(:loop_globs)
         eff.target = cli.target if cli_set.includes?(:target)

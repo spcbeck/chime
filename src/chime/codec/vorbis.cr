@@ -74,7 +74,10 @@ module Chime
           bitrate = vi.bitrate_nominal.to_i64 if bitrate <= 0
           bitrate_opt = bitrate > 0 ? bitrate : nil
           decoded_ram = frames * channels.to_i64 * 2_i64
-          loop_region = extract_loop_region(LibVorbis.ov_comment(pointerof(vf), -1), frames)
+          tags = read_vorbis_tags(LibVorbis.ov_comment(pointerof(vf), -1))
+          loop_region = LoopRegion.from_vorbis_tags(tags, frames)
+          bpm, beat_count, bar_beats = extract_musical_tags(tags)
+          chime_tags = ChimeTags.from_vorbis_tags(tags)
 
           AudioInfo.new(
             format: Format::OGG,
@@ -87,7 +90,11 @@ module Chime
             decoded_ram_bytes: decoded_ram,
             path: filename,
             bitrate_bps: bitrate_opt,
-            loop_region: loop_region
+            loop_region: loop_region,
+            bpm: bpm,
+            beat_count: beat_count,
+            bar_beats: bar_beats,
+            chime_tags: chime_tags
           )
         ensure
           LibVorbis.ov_clear(pointerof(vf))
@@ -177,10 +184,29 @@ module Chime
         serial : Int32? = nil,
         loop_region : LoopRegion? = nil,
         comments : Hash(String, String)? = nil,
+        bpm : Float64? = nil,
+        beat_count : Int32? = nil,
+        bar_beats : Int32? = nil,
+        chime_tags : Hash(String, String)? = nil,
       ) : Nil
         if quality < -0.1_f32 || quality > 1.0_f32
           raise ValidationError.new("OGG Vorbis quality must be in [-0.1, 1.0] (got #{quality})")
         end
+        if b = bpm
+          raise ValidationError.new("BPM must be > 0 (got #{b})") unless b.finite? && b > 0.0
+        end
+        if bc = beat_count
+          raise ValidationError.new("beat_count must be > 0 (got #{bc})") unless bc > 0
+        end
+        if bb = bar_beats
+          raise ValidationError.new("bar_beats must be >= 2 (got #{bb})") unless bb >= 2
+        end
+
+        merged_comments = if comments || chime_tags
+                            m = comments ? comments.dup : {} of String => String
+                            chime_tags.try { |tags_map| m.merge!(tags_map) }
+                            m.empty? ? nil : m
+                          end
 
         vi = LibVorbis::VorbisInfo.new
         LibVorbis.vorbis_info_init(pointerof(vi))
@@ -201,7 +227,17 @@ module Chime
               LibVorbis.vorbis_comment_add_tag(pointerof(vc), "LOOPSTART", lr.start_frame.to_s)
               LibVorbis.vorbis_comment_add_tag(pointerof(vc), "LOOPLENGTH", lr.length_frames.to_s)
             end
-            if extra = comments
+            if b = bpm
+              b_str = (b - b.round).abs < 1e-6 ? b.round.to_i64.to_s : b.round(4).to_s
+              LibVorbis.vorbis_comment_add_tag(pointerof(vc), "BPM", b_str)
+            end
+            if bc = beat_count
+              LibVorbis.vorbis_comment_add_tag(pointerof(vc), "BEAT_COUNT", bc.to_s)
+            end
+            if bb = bar_beats
+              LibVorbis.vorbis_comment_add_tag(pointerof(vc), "BAR_BEATS", bb.to_s)
+            end
+            if extra = merged_comments
               extra.keys.sort!.each do |key|
                 LibVorbis.vorbis_comment_add_tag(pointerof(vc), key, extra[key])
               end
@@ -216,7 +252,7 @@ module Chime
               raise CodecError.new("vorbis_block_init failed (err=#{rc})") if rc != 0
               begin
                 os = LibVorbis::OggStreamState.new
-                stream_serial = serial || derive_serial(buffer, quality, loop_region, comments)
+                stream_serial = serial || derive_serial(buffer, quality, loop_region, merged_comments, bpm, beat_count, bar_beats)
                 rc = LibVorbis.ogg_stream_init(pointerof(os), stream_serial)
                 raise CodecError.new("ogg_stream_init failed (err=#{rc})") if rc != 0
                 begin
@@ -238,10 +274,10 @@ module Chime
         end
       end
 
-      private def self.extract_loop_region(vc_ptr : LibVorbis::VorbisComment*, frames : Int64) : LoopRegion?
-        return if vc_ptr.null?
+      private def self.read_vorbis_tags(vc_ptr : LibVorbis::VorbisComment*) : Array(String)
+        return [] of String if vc_ptr.null?
         vc = vc_ptr.value
-        return if vc.comments <= 0 || vc.user_comments.null? || vc.comment_lengths.null?
+        return [] of String if vc.comments <= 0 || vc.user_comments.null? || vc.comment_lengths.null?
 
         tags = Array(String).new(vc.comments)
         vc.comments.times do |idx|
@@ -251,8 +287,36 @@ module Chime
           next if ptr.null?
           tags << String.new(Slice(UInt8).new(ptr, len))
         end
+        tags
+      end
 
-        LoopRegion.from_vorbis_tags(tags, frames)
+      private def self.extract_musical_tags(tags : Array(String)) : {Float64?, Int32?, Int32?}
+        bpm : Float64? = nil
+        beat_count : Int32? = nil
+        bar_beats : Int32? = nil
+
+        tags.each do |tag|
+          if eq_idx = tag.index('=')
+            key = tag[0...eq_idx].strip.upcase
+            val = tag[(eq_idx + 1)..].strip
+            case key
+            when "BPM"
+              if parsed = val.to_f64?
+                bpm = parsed if parsed.finite? && parsed > 0.0
+              end
+            when "BEAT_COUNT", "BEATCOUNT"
+              if parsed = val.to_i32?
+                beat_count = parsed if parsed > 0
+              end
+            when "BAR_BEATS", "BARBEATS"
+              if parsed = val.to_i32?
+                bar_beats = parsed if parsed >= 2
+              end
+            end
+          end
+        end
+
+        {bpm, beat_count, bar_beats}
       end
 
       private def self.derive_serial(
@@ -260,6 +324,9 @@ module Chime
         quality : Float32,
         loop_region : LoopRegion? = nil,
         comments : Hash(String, String)? = nil,
+        bpm : Float64? = nil,
+        beat_count : Int32? = nil,
+        bar_beats : Int32? = nil,
       ) : Int32
         digest = Digest::SHA256.new
         header = IO::Memory.new(36)
@@ -275,6 +342,15 @@ module Chime
           header.write_bytes(0_u8, IO::ByteFormat::LittleEndian)
         end
         digest.update(header.to_slice)
+        if b = bpm
+          digest.update("BPM=#{b}\0")
+        end
+        if bc = beat_count
+          digest.update("BEAT_COUNT=#{bc}\0")
+        end
+        if bb = bar_beats
+          digest.update("BAR_BEATS=#{bb}\0")
+        end
         if extra = comments
           extra.keys.sort!.each do |key|
             digest.update(key)

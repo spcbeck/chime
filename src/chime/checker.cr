@@ -25,6 +25,7 @@ module Chime
       property? forbid_fake_stereo : Bool
       property min_stereo_correlation : Float64?
       property max_loop_seam_db : Float64?
+      property max_loop_seam_rms_db : Float64?
       property max_lra_lu : Float64?
       property target : Target?
       property loop_globs : Array(String)?
@@ -52,6 +53,7 @@ module Chime
         @forbid_fake_stereo : Bool = false,
         @min_stereo_correlation : Float64? = nil,
         @max_loop_seam_db : Float64? = nil,
+        @max_loop_seam_rms_db : Float64? = nil,
         @max_lra_lu : Float64? = nil,
         @target : Target? = nil,
         @loop_globs : Array(String)? = nil,
@@ -74,6 +76,7 @@ module Chime
           @forbid_fake_stereo ||
           !@min_stereo_correlation.nil? ||
           !@max_loop_seam_db.nil? ||
+          !@max_loop_seam_rms_db.nil? ||
           !@max_lra_lu.nil?
       end
     end
@@ -215,7 +218,7 @@ module Chime
           need_loudness = !config.min_lufs.nil? || !config.max_lufs.nil? || !config.max_lra_lu.nil?
           need_lra = !config.max_lra_lu.nil?
           need_stereo = config.forbid_fake_stereo? || !config.min_stereo_correlation.nil?
-          need_seam = !config.max_loop_seam_db.nil? && Chime.loop_asset?(path, info, loop_globs: config.loop_globs)
+          need_seam = (!config.max_loop_seam_db.nil? || !config.max_loop_seam_rms_db.nil?) && Chime.loop_asset?(path, info, loop_globs: config.loop_globs)
           metrics = Analyzer.analyze(
             buf,
             loop_region: info.loop_region,
@@ -302,7 +305,14 @@ module Chime
 
           if max_seam = config.max_loop_seam_db
             if Chime.loop_asset?(path, info, loop_globs: config.loop_globs) && metrics.loop_seam_db > max_seam
-              issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS")
+              seam = metrics.loop_seam
+              issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS (jump=#{seam.amplitude_jump_db.round(2)} dBFS, rms_diff=#{seam.rms_mismatch_db.round(2)} dB)")
+            end
+          end
+
+          if max_seam_rms = config.max_loop_seam_rms_db
+            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs) && metrics.loop_seam.rms_mismatch_db > max_seam_rms
+              issues << AuditIssue.new(path, "chime.loop_seam_rms", Severity::Error, "Loop seam RMS mismatch #{metrics.loop_seam.rms_mismatch_db.round(2)} dB exceeds max #{max_seam_rms} dB")
             end
           end
 

@@ -22,6 +22,7 @@ module Chime
       when "inspect"           then handle_inspect(rest, stdout)
       when "cook"              then handle_cook(rest, stdout, stdin)
       when "slice"             then handle_slice(rest, stdout)
+      when "loop-find"         then handle_loop_find(rest, stdout)
       when "check"             then handle_check(rest, stdout)
       when "godot-imports"     then handle_godot_imports(rest, stdout)
       when "godot-randomizer"  then handle_godot_randomizer(rest, stdout)
@@ -42,10 +43,11 @@ module Chime
 
         Commands:
           inspect           Inspect container metadata and optional PCM signal metrics
-          cook              Process and encode WAV/OGG/AIFF/MP3/Opus audio with mastering DSP, presets, loop pre-roll, and stdin raw PCM
+          cook              Process and encode WAV/OGG/AIFF/MP3/Opus audio with time-range slicing, DSP, presets, loop pre-roll, and chime tags
           slice             Extract onset-snapped audio stems with fades and optional pitch shifting
+          loop-find         Scan audio for steady, phase-aligned, zero-crossing loop boundaries
           check             Validate audio budgets (CLI or per-glob --config) and Godot 4 .import sidecars
-          godot-imports     Enforce or audit Godot 4 .ogg.import / .wav.import / .mp3.import sidecar settings
+          godot-imports     Enforce, audit, or generate Godot 4 .ogg.import / .wav.import / .mp3.import sidecars
           godot-randomizer  Emit Godot 4 AudioStreamRandomizer .tres files (directory scan or manifest batch mode)
           godot-interactive Emit Godot 4 AudioStreamInteractive .tres files from YAML/JSON clip and transition manifests
           audit-dups        Detect exact PCM and acoustically equivalent duplicate audio files
@@ -82,6 +84,17 @@ module Chime
           stdout.puts "#{info.path || "<buffer>"}: #{info.format.label.upcase} #{info.sample_rate}Hz #{info.channels}ch #{info.duration_sec.round(3)}s (#{info.file_size} B disk, #{info.decoded_ram_bytes} B PCM#{loop_str})"
           if m = rep.metrics
             stdout.puts "  peak=#{m.peak_dbfs.round(2)} dBFS  tp=#{m.true_peak_dbtp.round(2)} dBTP  rms=#{m.rms_dbfs.round(2)} dBFS  lufs=#{m.integrated_lufs.round(2)}  lra=#{m.loudness_range_lu.round(2)} LU  dc=#{m.dc_offset.round(4)}  clips=#{m.clipping_samples}"
+            seam = m.loop_seam
+            stdout.puts "  loop_seam: click=#{seam.slope_click_db.round(2)} dBFS  jump=#{seam.amplitude_jump_db.round(2)} dBFS  rms_diff=#{seam.rms_mismatch_db.round(2)} dB (#{seam.window_ms.round(1)}ms)"
+          end
+          if info.bpm || info.beat_count || info.bar_beats
+            stdout.puts "  bpm=#{info.bpm || "-"}  beat_count=#{info.beat_count || "-"}  bar_beats=#{info.bar_beats || "-"}"
+          end
+          if tags = info.chime_tags
+            unless tags.empty?
+              tag_str = tags.keys.sort!.map { |key| "#{key}=#{tags[key]}" }.join(" ")
+              stdout.puts "  chime_tags=#{tag_str}"
+            end
           end
         end
       end
@@ -138,13 +151,24 @@ module Chime
         opts.on("--no-auto-headroom", "Disable automatic lossy (OGG/MP3) post-encode headroom backoff") { opts_cfg.auto_headroom = false }
         opts.on("--dither", "Apply deterministic TPDF dither when encoding 16/24-bit WAV or AIFF") { opts_cfg.dither = true }
         opts.on("--no-preserve-loops", "Do not copy WAV/OGG loop markers to output") { opts_cfg.preserve_loop_markers = false }
+        opts.on("--bpm F", "Tag OGG Vorbis with musical tempo in BPM (> 0)") { |v| opts_cfg.bpm = v.to_f64; cli_set << :bpm }
+        opts.on("--beat-count N", "Tag OGG Vorbis with explicit beat count (> 0)") { |v| opts_cfg.beat_count = v.to_i32; cli_set << :beat_count }
+        opts.on("--bar-beats N", "Tag OGG Vorbis with beats per bar (>= 2)") { |v| opts_cfg.bar_beats = v.to_i32; cli_set << :bar_beats }
         opts.on("--no-verify", "Skip post-encode verification readback") { opts_cfg.verify_encoded = false }
         opts.on("--trim-silence", "Trim leading/trailing silence") { opts_cfg.trim_silence = true; cli_set << :trim_silence }
         opts.on("--trim-threshold DB", "Silence trim threshold in dBFS") { |v| opts_cfg.trim_threshold_db = v.to_f64 }
         opts.on("--trim-pad MS", "Silence trim padding in ms") { |v| opts_cfg.trim_pad_ms = v.to_f64 }
         opts.on("--trim-fade MS", "Silence trim edge fade in ms") { |v| opts_cfg.trim_fade_ms = v.to_f64 }
+        opts.on("--start SEC", "Extract starting at SEC seconds before DSP") { |v| opts_cfg.start_sec = v.to_f64 }
+        opts.on("--duration SEC", "Extract at most SEC seconds before DSP") { |v| opts_cfg.duration_sec = v.to_f64 }
+        opts.on("--end SEC", "Extract ending at SEC seconds before DSP (mutually exclusive with --duration)") { |v| opts_cfg.end_sec = v.to_f64 }
+        opts.on("--snap-zero-crossing", "Snap loop boundaries to phase-aligned rising zero-crossings") { opts_cfg.snap_zero_crossing = true }
+        opts.on("--snap-window MS", "Zero-crossing snap search window in ms (default: 25)") { |v| opts_cfg.snap_window_ms = v.to_f64 }
         opts.on("--loop-crossfade MS", "Equal-power loop crossfade in ms") { |v| opts_cfg.loop_crossfade_ms = v.to_f64 }
         opts.on("--auto-loop-crossfade MS", "Auto crossfade for *_loop files in ms") { |v| opts_cfg.auto_loop_crossfade_ms = v.to_f64 }
+        opts.on("--skip-crossfade-if-looped", "Skip loop crossfade when input carries CHIME_LOOP_COOKED=1 tag") { opts_cfg.skip_crossfade_if_looped = true }
+        opts.on("--respect-chime-tags", "Respect CHIME_LOOP_COOKED and CHIME_LIMITED tags to avoid double-crossfading/limiting") { opts_cfg.respect_chime_tags = true }
+        opts.on("--no-chime-tags", "Do not embed CHIME_* metadata tags in output") { opts_cfg.write_chime_tags = false }
         opts.on("--input-format FMT", "Raw PCM input format when reading stdin ('-') or headerless file: f32le or s16le") { |v| input_format = Codec::PCM::RawFormat.parse(v) }
         opts.on("--input-rate HZ", "Raw PCM input sample rate in Hz") { |v| input_rate = v.to_i32 }
         opts.on("--input-channels N", "Raw PCM input channel count") { |v| input_channels = v.to_i32 }
@@ -238,7 +262,11 @@ module Chime
           input_label: "<stdin>",
           src_loop_region: src_info.loop_region,
           src_frames: buf.frames.to_i64,
-          is_loop: Chime.loop_asset?(dest, src_info)
+          is_loop: Chime.loop_asset?(dest, src_info),
+          src_bpm: src_info.bpm,
+          src_beat_count: src_info.beat_count,
+          src_bar_beats: src_info.bar_beats,
+          src_chime_tags: src_info.chime_tags
         )
         print_cook_result(stdout, result, json_output)
       elsif Dir.exists?(input)
@@ -383,6 +411,72 @@ module Chime
       0
     end
 
+    private struct LoopFindOutput
+      include JSON::Serializable
+
+      getter input_path : String
+      @[JSON::Field(emit_null: false)]
+      getter output_path : String?
+      getter candidates : Array(Transforms::LoopFinder::Candidate)
+
+      def initialize(
+        @input_path : String,
+        @output_path : String?,
+        @candidates : Array(Transforms::LoopFinder::Candidate),
+      )
+      end
+    end
+
+    private def self.handle_loop_find(args : Array(String), stdout : IO) : Int32
+      opts_cfg = Transforms::LoopFinder::FindOptions.new
+      out_path : String? = nil
+      explicit_format : Format? = nil
+      json_output = false
+      help_requested = false
+      inputs = [] of String
+
+      parser = OptionParser.new do |opts|
+        opts.banner = "Usage: chime loop-find <input> [options]"
+        opts.on("--min-duration SEC", "Minimum loop duration in seconds (default: 1.0)") { |v| opts_cfg.min_duration_sec = v.to_f64 }
+        opts.on("--max-duration SEC", "Maximum loop duration in seconds (default: 4.0)") { |v| opts_cfg.max_duration_sec = v.to_f64 }
+        opts.on("--target-duration SEC", "Preferred loop duration in seconds") { |v| opts_cfg.target_duration_sec = v.to_f64 }
+        opts.on("--start SEC", "Search region start time in seconds") { |v| opts_cfg.start_sec = v.to_f64 }
+        opts.on("--end SEC", "Search region end time in seconds") { |v| opts_cfg.end_sec = v.to_f64 }
+        opts.on("--top N", "Number of ranked candidates to output (default: 5)") { |v| opts_cfg.top = v.to_i32 }
+        opts.on("-o PATH", "--output PATH", "Write top-ranked candidate loop segment to PATH") { |v| out_path = v }
+        opts.on("--format FMT", "Output format when using -o (default: inferred from -o or wav)") { |v| explicit_format = Format.parse(v) }
+        opts.on("--json", "Emit JSON output") { json_output = true }
+        opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
+        opts.unknown_args { |unknown| inputs.concat(unknown) }
+      end
+      parser.parse(args)
+      return 0 if help_requested
+      raise ValidationError.new("chime loop-find requires exactly one input audio file") unless inputs.size == 1
+
+      buf = Chime.read(inputs[0])
+      candidates = Transforms::LoopFinder.find(buf, opts_cfg)
+
+      if dest = out_path
+        raise ValidationError.new("No loop candidates found for '#{inputs[0]}'") if candidates.empty?
+        best = candidates[0]
+        sliced = Transforms::Trim.slice_frames(buf, best.start_frame, best.end_frame)
+        fmt = explicit_format || Format.from_extension?(dest) || Format::WAV
+        Chime.write(dest, sliced, format: fmt)
+      end
+
+      if json_output
+        stdout.puts LoopFindOutput.new(inputs[0], out_path, candidates).to_pretty_json
+      else
+        stdout.puts "Loop candidates for #{inputs[0]} (#{candidates.size} found):"
+        candidates.each_with_index do |cand, idx|
+          seam = cand.loop_seam
+          stdout.puts "  ##{idx + 1} score=#{cand.score.round(2)}  --start #{cand.start_sec.round(4)} --duration #{cand.duration_sec.round(4)}  [frames #{cand.start_frame}..#{cand.end_frame})  corr=#{cand.correlation.round(3)}  click=#{seam.slope_click_db.round(2)} dBFS  rms_diff=#{seam.rms_mismatch_db.round(2)} dB  stab=#{cand.rms_stability_db.round(2)} dB"
+        end
+        stdout.puts "Wrote best loop candidate to #{out_path}" if out_path
+      end
+      0
+    end
+
     private def self.handle_check(args : Array(String), stdout : IO) : Int32
       cfg = Checker::Config.new
       cli_set = Set(Symbol).new
@@ -415,7 +509,8 @@ module Chime
         opts.on("--max-trailing-silence MS", "Maximum trailing silence in ms") { |v| cfg.max_trailing_silence_ms = v.to_f64; cli_set << :max_trailing_silence }
         opts.on("--forbid-fake-stereo", "Fail on dual-mono (identical L/R) stereo audio") { cfg.forbid_fake_stereo = true; cli_set << :forbid_fake_stereo }
         opts.on("--min-phase-correlation FLOAT", "Minimum stereo L/R phase correlation [-1..1]") { |v| cfg.min_stereo_correlation = v.to_f64; cli_set << :min_phase_correlation }
-        opts.on("--max-loop-seam DB", "Maximum loop wrap discontinuity dBFS on looping files") { |v| cfg.max_loop_seam_db = v.to_f64; cli_set << :max_loop_seam }
+        opts.on("--max-loop-seam DB", "--max-loop-seam-db DB", "Maximum loop wrap discontinuity dBFS on looping files") { |v| cfg.max_loop_seam_db = v.to_f64; cli_set << :max_loop_seam }
+        opts.on("--max-loop-seam-rms-db DB", "Maximum short-window RMS mismatch in dB across loop boundary") { |v| cfg.max_loop_seam_rms_db = v.to_f64; cli_set << :max_loop_seam_rms }
         opts.on("--max-lra LU", "Maximum EBU R128 loudness range in LU") { |v| cfg.max_lra_lu = v.to_f64; cli_set << :max_lra }
         opts.on("--target NAME", "Target engine (e.g. godot4)") { |v| cfg.target = Target.parse(v); cli_set << :target }
         opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| cfg.jobs = v.to_i32 }
@@ -458,9 +553,11 @@ module Chime
       paths = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--loop-glob GLOB] [--wav-compress MODE] [--jobs N] [--json]"
+        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--create-missing] [--res-root PATH] [--loop-glob GLOB] [--wav-compress MODE] [--jobs N] [--json]"
         opts.on("--check", "Verify .import files without modifying; exit 2 on non-compliance") { opts_cfg.check = true }
         opts.on("--dry-run", "Report changes without writing .import files") { opts_cfg.dry_run = true }
+        opts.on("--create-missing", "Generate minimal valid Godot 4 .import sidecars for audio files missing one") { opts_cfg.create_missing = true }
+        opts.on("--res-root PATH", "Godot project res:// root directory (auto-detected via project.godot when omitted)") { |v| opts_cfg.res_root = v }
         opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v }
         opts.on("--wav-compress MODE", "Godot WAV compress/mode for large WAVs (default: 2 = QOA)") { |v| opts_cfg.large_wav_compress_mode = v.to_i32 }
         opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| opts_cfg.jobs = v.to_i32 }
@@ -478,8 +575,11 @@ module Chime
         stdout.puts report.to_pretty_json
       else
         verb = (opts_cfg.check? || opts_cfg.dry_run?) ? "would modify" : "modified"
+        create_verb = (opts_cfg.check? || opts_cfg.dry_run?) ? "would create" : "created"
+        created_suffix = (opts_cfg.create_missing? || report.created_files > 0) ? ", #{report.created_files} #{create_verb}" : ""
         err_suffix = report.error_files > 0 ? ", #{report.error_files} error(s)" : ""
-        stdout.puts "Godot audio imports: #{report.total_files} total, #{report.compliant_files} compliant, #{report.modified_files} #{verb}, #{report.missing_asset_files} dangling#{err_suffix}"
+        stdout.puts "Godot audio imports: #{report.total_files} total, #{report.compliant_files} compliant, #{report.modified_files} #{verb}#{created_suffix}, #{report.missing_asset_files} dangling#{err_suffix}"
+        report.created_paths.each { |path| stdout.puts "  + #{path}" }
         report.modified_paths.each { |path| stdout.puts "  ~ #{path}" }
         report.missing_asset_paths.each { |path| stdout.puts "  ! missing backing audio: #{path}" }
         report.error_paths.each { |path| stdout.puts "  ! error inspecting audio: #{path}" }
@@ -563,15 +663,19 @@ module Chime
       res_root : String? = nil
       out_path : String? = nil
       manifest_path : String? = nil
+      check_only = false
+      strict = false
       json_output = false
       help_requested = false
       positionals = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime godot-interactive <manifest.yml|json> [--res-root <root>] [-o <output.tres>] [--json]"
+        opts.banner = "Usage: chime godot-interactive <manifest.yml|json> [--res-root <root>] [-o <output.tres>] [--check] [--strict] [--json]"
         opts.on("--res-root PATH", "Godot project res:// root directory") { |v| res_root = v }
         opts.on("-o PATH", "--output PATH", "Output .tres path override for single-stream manifests") { |v| out_path = v }
         opts.on("--manifest PATH", "YAML/JSON manifest defining AudioStreamInteractive clips and transitions") { |v| manifest_path = v }
+        opts.on("--check", "Audit manifest stream references and beat/bar BPM metadata without writing") { check_only = true }
+        opts.on("--strict", "Treat audit warnings as errors when using --check") { strict = true }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| positionals.concat(unknown) }
@@ -581,6 +685,26 @@ module Chime
 
       mpath = manifest_path || (positionals.size == 1 ? positionals[0] : nil)
       raise ValidationError.new("chime godot-interactive requires a manifest file path") unless mpath
+
+      if check_only
+        issues = Godot::InteractiveEmitter.audit_manifest(mpath, res_root_override: res_root)
+        err_cnt = issues.count(&.severity.error?)
+        warn_cnt = issues.count(&.severity.warning?)
+        passed = err_cnt == 0 && (!strict || warn_cnt == 0)
+        if json_output
+          stdout.puts({
+            "passed"        => passed,
+            "error_count"   => err_cnt,
+            "warning_count" => warn_cnt,
+            "issues"        => issues,
+          }.to_pretty_json)
+        else
+          status = passed ? "PASSED" : "FAILED"
+          stdout.puts "Interactive audio check #{status}: #{err_cnt} error(s), #{warn_cnt} warning(s)"
+          issues.each { |issue| stdout.puts "  [#{issue.severity.label}] #{issue.rule} (#{issue.path}): #{issue.message}" }
+        end
+        return passed ? 0 : 2
+      end
 
       report = Godot::InteractiveEmitter.emit_from_manifest(mpath, res_root_override: res_root, output_override: out_path)
       if json_output

@@ -134,6 +134,7 @@ module Chime
         bitrate_bps = duration > 0.0 ? ((bytes.size.to_f64 * 8.0) / duration).round.to_i64 : nil
         decoded_ram = frames * head.channels.to_i64 * 2_i64
         loop_region = LoopRegion.from_vorbis_tags(stream.tags, frames)
+        chime_tags = ChimeTags.from_vorbis_tags(stream.tags)
 
         AudioInfo.new(
           format: Format::OPUS,
@@ -146,7 +147,8 @@ module Chime
           file_size: bytes.size.to_i64,
           decoded_ram_bytes: decoded_ram,
           path: filename,
-          loop_region: loop_region
+          loop_region: loop_region,
+          chime_tags: chime_tags
         )
       end
 
@@ -216,6 +218,7 @@ module Chime
         bitrate : Int32? = nil,
         profile : Profile = Profile::Music,
         loop_region : LoopRegion? = nil,
+        chime_tags : Hash(String, String)? = nil,
       ) : Nil
         {% if flag?(:without_opus) %}
           raise ValidationError.new("Opus encoding is disabled (chime compiled with -Dwithout_opus)")
@@ -233,7 +236,7 @@ module Chime
             orig_48k_frames = ((orig_enc_frames * 48000_i64 + enc_sr.to_i64 - 1_i64) // enc_sr.to_i64)
             final_granule = pre_skip_48k.to_i64 + orig_48k_frames
 
-            serial = derive_serial(work_buf, quality, bitrate, profile, enc_loop)
+            serial = derive_serial(work_buf, quality, bitrate, profile, enc_loop, chime_tags)
             os = LibVorbis::OggStreamState.new
             rc = LibVorbis.ogg_stream_init(pointerof(os), serial)
             raise CodecError.new("ogg_stream_init failed (err=#{rc})") if rc != 0
@@ -245,7 +248,7 @@ module Chime
               submit_ogg_packet(pointerof(os), head_bytes, b_o_s: true, e_o_s: false, granule: 0_i64, packetno: 0_i64)
               flush_ogg_pages(pointerof(os), pointerof(og), io)
 
-              tags_bytes = build_opus_tags(enc_loop)
+              tags_bytes = build_opus_tags(enc_loop, chime_tags)
               submit_ogg_packet(pointerof(os), tags_bytes, b_o_s: false, e_o_s: false, granule: 0_i64, packetno: 1_i64)
               flush_ogg_pages(pointerof(os), pointerof(og), io)
 
@@ -432,12 +435,20 @@ module Chime
           io.to_slice
         end
 
-        private def self.build_opus_tags(loop_region : LoopRegion?) : Bytes
+        private def self.build_opus_tags(
+          loop_region : LoopRegion?,
+          chime_tags : Hash(String, String)? = nil,
+        ) : Bytes
           vendor = "chime #{Chime::VERSION}"
           comments = [] of String
           if lr = loop_region
             comments << "LOOPSTART=#{lr.start_frame}"
             comments << "LOOPLENGTH=#{lr.length_frames}"
+          end
+          if ct = chime_tags
+            ct.keys.sort!.each do |key|
+              comments << "#{key}=#{ct[key]}"
+            end
           end
 
           io = IO::Memory.new
@@ -458,6 +469,7 @@ module Chime
           bitrate : Int32?,
           profile : Profile,
           loop_region : LoopRegion?,
+          chime_tags : Hash(String, String)? = nil,
         ) : Int32
           digest = Digest::SHA256.new
           header = IO::Memory.new(44)
@@ -475,6 +487,14 @@ module Chime
             header.write_bytes(0_u8, IO::ByteFormat::LittleEndian)
           end
           digest.update(header.to_slice)
+          if ct = chime_tags
+            ct.keys.sort!.each do |key|
+              digest.update(key)
+              digest.update("=")
+              digest.update(ct[key])
+              digest.update("\0")
+            end
+          end
           unless buffer.samples.empty?
             raw = Slice(UInt8).new(buffer.samples.to_unsafe.as(UInt8*), buffer.samples.size * sizeof(Float32))
             digest.update(raw)

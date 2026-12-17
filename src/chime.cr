@@ -38,6 +38,7 @@ require "./chime/transforms/normalize"
 require "./chime/transforms/compressor"
 require "./chime/transforms/trim"
 require "./chime/transforms/loop"
+require "./chime/transforms/loop_finder"
 require "./chime/transforms/slice"
 require "./chime/presets"
 require "./chime/godot/import_auditor"
@@ -52,7 +53,7 @@ require "./chime/manifest"
 
 # Pure-Crystal WAV & DSP audio pipeline library and CLI with native `libogg`/`libvorbis` support.
 module Chime
-  VERSION = "0.8.0"
+  VERSION = "0.9.0"
 
   @@mkdir_mutex = Sync::Mutex.new
 
@@ -78,8 +79,26 @@ module Chime
     bitrate : Int32? = nil,
     mp3_quality : Int32 = Codec::MP3::DEFAULT_LAME_QUALITY,
     opus_profile : Codec::Opus::Profile = Codec::Opus::Profile::Music,
+    bpm : Float64? = nil,
+    beat_count : Int32? = nil,
+    bar_beats : Int32? = nil,
+    chime_tags : Hash(String, String)? = nil,
   ) : Bytes
-    Codec.encode(buffer, format: format, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality, opus_profile: opus_profile)
+    Codec.encode(
+      buffer,
+      format: format,
+      quality: quality,
+      bit_depth: bit_depth,
+      dither: dither,
+      loop_region: loop_region,
+      bitrate: bitrate,
+      mp3_quality: mp3_quality,
+      opus_profile: opus_profile,
+      bpm: bpm,
+      beat_count: beat_count,
+      bar_beats: bar_beats,
+      chime_tags: chime_tags
+    )
   end
 
   def self.read_bytes(path : String) : Bytes
@@ -172,10 +191,28 @@ module Chime
     loop_region : LoopRegion? = nil,
     bitrate : Int32? = nil,
     mp3_quality : Int32 = Codec::MP3::DEFAULT_LAME_QUALITY,
+    bpm : Float64? = nil,
+    beat_count : Int32? = nil,
+    bar_beats : Int32? = nil,
+    chime_tags : Hash(String, String)? = nil,
   ) : Nil
     fmt = format || Format.from_extension(path)
     write_atomic(path) do |io|
-      Codec.encode(buffer, io, format: fmt, quality: quality, bit_depth: bit_depth, dither: dither, loop_region: loop_region, bitrate: bitrate, mp3_quality: mp3_quality)
+      Codec.encode(
+        buffer,
+        io,
+        format: fmt,
+        quality: quality,
+        bit_depth: bit_depth,
+        dither: dither,
+        loop_region: loop_region,
+        bitrate: bitrate,
+        mp3_quality: mp3_quality,
+        bpm: bpm,
+        beat_count: beat_count,
+        bar_beats: bar_beats,
+        chime_tags: chime_tags
+      )
     end
   end
 

@@ -1,6 +1,24 @@
 require "json"
 
 module Chime
+  # Detailed loop-seam continuity metrics across the end -> start wrap boundary.
+  struct LoopSeamMetrics
+    include JSON::Serializable
+
+    getter amplitude_jump_db : Float64
+    getter slope_click_db : Float64
+    getter rms_mismatch_db : Float64
+    getter window_ms : Float64
+
+    def initialize(
+      @amplitude_jump_db : Float64 = -120.0,
+      @slope_click_db : Float64 = -120.0,
+      @rms_mismatch_db : Float64 = 0.0,
+      @window_ms : Float64 = 0.0,
+    )
+    end
+  end
+
   # Signal-level measurements computed from decoded PCM samples.
   struct SignalMetrics
     include JSON::Serializable
@@ -16,6 +34,7 @@ module Chime
     getter leading_silence_sec : Float64
     getter trailing_silence_sec : Float64
     getter loop_seam_db : Float64
+    getter loop_seam : LoopSeamMetrics
     getter stereo_correlation : Float64?
     getter? fake_stereo : Bool
     getter loudness_range_lu : Float64
@@ -35,9 +54,11 @@ module Chime
       @stereo_correlation : Float64? = nil,
       @fake_stereo : Bool = false,
       @loudness_range_lu : Float64 = 0.0,
+      loop_seam : LoopSeamMetrics? = nil,
     )
       @true_peak_linear = true_peak_linear || @peak_linear
       @true_peak_dbtp = true_peak_dbtp || @peak_dbfs
+      @loop_seam = loop_seam || LoopSeamMetrics.new(slope_click_db: @loop_seam_db)
     end
   end
 
@@ -164,7 +185,7 @@ module Chime
                   end
       true_peak_lin = compute_true_peak ? Math.max(peak_lin, compute_true_peak(buffer)) : peak_lin
       true_peak_db = linear_to_db(true_peak_lin)
-      loop_seam_db = compute_loop_seam ? compute_loop_seam_db(buffer, loop_region) : FLOOR_DB
+      loop_seam = compute_loop_seam ? analyze_loop_seam(buffer, loop_region) : LoopSeamMetrics.new
       stereo_corr, is_fake_stereo = compute_stereo ? compute_stereo_metrics(buffer) : {nil, false}
 
       SignalMetrics.new(
@@ -178,7 +199,8 @@ module Chime
         clipping_samples: clip_count,
         leading_silence_sec: lead_sec,
         trailing_silence_sec: trail_sec,
-        loop_seam_db: loop_seam_db,
+        loop_seam_db: loop_seam.slope_click_db,
+        loop_seam: loop_seam,
         stereo_correlation: stereo_corr,
         fake_stereo: is_fake_stereo,
         loudness_range_lu: lra
@@ -300,11 +322,15 @@ module Chime
       local_peak
     end
 
-    # Second-order wrap discontinuity level (dBFS) across the end -> start loop boundary.
-    def self.compute_loop_seam_db(buffer : AudioBuffer, loop_region : LoopRegion? = nil) : Float64
+    # Detailed loop-seam continuity metrics (amplitude jump, slope/click discontinuity, and short-window RMS mismatch).
+    def self.analyze_loop_seam(
+      buffer : AudioBuffer,
+      loop_region : LoopRegion? = nil,
+      window_ms : Float64 = 50.0,
+    ) : LoopSeamMetrics
       frames = buffer.frames
       channels = buffer.channels
-      return FLOOR_DB if frames < 2
+      return LoopSeamMetrics.new if frames < 2
 
       start_f, end_f = if (lr = loop_region) && lr.start_frame >= 0 && lr.end_frame > lr.start_frame + 1 && lr.end_frame <= frames
                          {lr.start_frame.to_i32, lr.end_frame.to_i32}
@@ -312,28 +338,86 @@ module Chime
                          {0, frames}
                        end
       span = end_f - start_f
-      return FLOOR_DB if span < 2
+      return LoopSeamMetrics.new if span < 2
 
       samples = buffer.samples
-      max_err = 0.0
+      max_jump = 0.0
+      max_click = 0.0
 
       ch = 0
       while ch < channels
         x0 = samples[start_f * channels + ch].to_f64
         xn1 = samples[(end_f - 1) * channels + ch].to_f64
+        jump = (x0 - xn1).abs
+        max_jump = jump if jump > max_jump
+
         err = if span >= 4
                 x1 = samples[(start_f + 1) * channels + ch].to_f64
                 xn2 = samples[(end_f - 2) * channels + ch].to_f64
                 expected_step = 0.5 * ((x1 - x0) + (xn1 - xn2))
-                ((x0 - xn1) - expected_step).abs
+                step_err = ((x0 - xn1) - expected_step).abs
+                if span >= 6
+                  x2 = samples[(start_f + 2) * channels + ch].to_f64
+                  xn3 = samples[(end_f - 3) * channels + ch].to_f64
+                  s_in1 = xn1 - xn2
+                  s_in2 = xn2 - xn3
+                  s_pred_in = 2.0 * s_in1 - s_in2
+                  s_out1 = x1 - x0
+                  s_out2 = x2 - x1
+                  s_pred_out = 2.0 * s_out1 - s_out2
+                  slope_err = 0.5 * (s_pred_out - s_pred_in).abs
+                  Math.max(step_err, slope_err)
+                else
+                  step_err
+                end
               else
-                (x0 - xn1).abs
+                jump
               end
-        max_err = err if err > max_err
+        max_click = err if err > max_click
         ch += 1
       end
 
-      linear_to_db(max_err)
+      win_frames = Math.min(span // 4, Math.max(1, ((window_ms / 1000.0) * buffer.sample_rate.to_f64).round.to_i32))
+      win_frames = 1 if win_frames < 1
+      denom = (win_frames * channels).to_f64
+
+      start_sq = 0.0
+      end_sq = 0.0
+      i = 0
+      while i < win_frames
+        s_base = (start_f + i) * channels
+        e_base = (end_f - win_frames + i) * channels
+        ch = 0
+        while ch < channels
+          sv = samples[s_base + ch].to_f64
+          ev = samples[e_base + ch].to_f64
+          start_sq += sv * sv
+          end_sq += ev * ev
+          ch += 1
+        end
+        i += 1
+      end
+
+      start_rms_db = linear_to_db(Math.sqrt(start_sq / denom))
+      end_rms_db = linear_to_db(Math.sqrt(end_sq / denom))
+      rms_mismatch_db = if start_rms_db <= FLOOR_DB + 0.1 && end_rms_db <= FLOOR_DB + 0.1
+                          0.0
+                        else
+                          (end_rms_db - start_rms_db).abs
+                        end
+      actual_win_ms = buffer.sample_rate > 0 ? (win_frames.to_f64 / buffer.sample_rate.to_f64 * 1000.0).round(2) : 0.0
+
+      LoopSeamMetrics.new(
+        amplitude_jump_db: linear_to_db(max_jump),
+        slope_click_db: linear_to_db(max_click),
+        rms_mismatch_db: rms_mismatch_db,
+        window_ms: actual_win_ms
+      )
+    end
+
+    # Second-order/slope wrap discontinuity level (dBFS) across the end -> start loop boundary.
+    def self.compute_loop_seam_db(buffer : AudioBuffer, loop_region : LoopRegion? = nil) : Float64
+      analyze_loop_seam(buffer, loop_region).slope_click_db
     end
 
     # Pearson stereo phase correlation [-1.0, 1.0] and fake-stereo (dual-mono) check.

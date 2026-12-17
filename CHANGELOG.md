@@ -4,6 +4,25 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Added
+* **Single-pass time-range extraction (`chime cook` & `Transforms::Trim`):** Added `--start SEC`, `--duration SEC`, and `--end SEC` (plus `start_sec`, `duration_sec`, `end_sec` in `chime.yml` manifests) to slice audio before applying the full `chime cook` DSP chain without intermediate files.
+* **Loop-seam continuity analysis & checks (`Analyzer`, `Checker`, `chime inspect`, `chime check`):** Added `LoopSeamMetrics` (`amplitude_jump_db`, `slope_click_db` with 3rd-order slope extrapolation, `rms_mismatch_db`, `window_ms`), `--max-loop-seam-rms-db` (`chime.loop_seam_rms`), and the `--max-loop-seam-db` alias.
+* **Loop boundary snapping & steady loop finder (`Transforms::LoopFinder`, `chime loop-find`):** Added `--snap-zero-crossing` / `--snap-window MS` to `chime cook` and a `chime loop-find` subcommand to locate steady, phase-aligned, zero-crossing loop windows and optionally export the top candidate.
+* **`CHIME_*` metadata tags & double-cook guards:** Embedded `CHIME_LOOP_COOKED`, `CHIME_LIMITED`, and `CHIME_CEILING_DB` tags across WAV (`LIST/INFO/ICMT`), OGG Vorbis, Opus, and AIFF (`ANNO`) containers, with `--skip-crossfade-if-looped`, `--respect-chime-tags`, and `--no-chime-tags` in `chime cook` and `chime.yml`.
+* **Godot 4 `.import` sidecar creation (`chime godot-imports --create-missing`):** Added `--create-missing` and `--res-root PATH` (auto-detecting `project.godot`) to generate minimal valid `.ogg.import`, `.wav.import`, and `.mp3.import` sidecars with enforced loop, beat, and compression settings.
+* **BPM/beat metadata sync & `AudioStreamInteractive` enhancements:** Added `--bpm`, `--beat-count`, and `--bar-beats` tagging in `Cooker`/`Vorbis`/`ImportAuditor`/`ImportEnforcer`, intro+loop crossfade support in `Transforms::Loop`, and `previous_position` transitions, `ext_resource` deduplication, and `--check` auditing in `Godot::InteractiveEmitter`.
+
+## [0.8.0] - 2026-12-11
+
+### Added
+* **Ogg Opus & QOA codecs (`Codec::Opus`, `Codec::QOA`):** Added Opus encoding/decoding/inspection (`libopus`, opt-out via `-Dwithout_opus`) and pure-Crystal QOA decoding/inspection.
+* **Godot 4 `AudioStreamInteractive` emitter (`chime godot-interactive`):** Added YAML/JSON clip and transition manifest support for emitting `AudioStreamInteractive` `.tres` resources.
+
+### Changed
+* **Crystal `>= 1.22.0`, `Sync` primitives, and `Chime::SIMD`:** Adopted Crystal 1.22+ `Sync::Mutex`, added x86_64/aarch64 SIMD kernels with scalar fallbacks (`Chime::SIMD`), and updated CI dependencies.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

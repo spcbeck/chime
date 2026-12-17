@@ -43,6 +43,8 @@ module Chime
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_loop_seam_db : Float64?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter max_loop_seam_rms_db : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_lra_lu : Float64?
       getter loop_globs : Array(String)?
       getter? strict : Bool?
@@ -103,6 +105,22 @@ module Chime
       getter? dither : Bool?
       getter? preserve_loop_markers : Bool?
       getter? verify_encoded : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter bpm : Float64?
+      getter beat_count : Int32?
+      getter bar_beats : Int32?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter start_sec : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter duration_sec : Float64?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter end_sec : Float64?
+      getter? snap_zero_crossing : Bool?
+      @[YAML::Field(converter: Chime::YamlFloatConverter)]
+      getter snap_window_ms : Float64?
+      getter? skip_crossfade_if_looped : Bool?
+      getter? respect_chime_tags : Bool?
+      getter? write_chime_tags : Bool?
       getter? emit_randomizer : Bool?
       getter randomizer_mode : String?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
@@ -168,6 +186,33 @@ module Chime
           unless st.finite? && st >= -48.0 && st <= 48.0
             raise ValidationError.new("#{context}: pitch_semitones must be in [-48, 48] (got #{st})")
           end
+        end
+        if b = bpm
+          raise ValidationError.new("#{context}: bpm must be > 0 (got #{b})") unless b.finite? && b > 0.0
+        end
+        if bc = beat_count
+          raise ValidationError.new("#{context}: beat_count must be > 0 (got #{bc})") unless bc > 0
+        end
+        if bb = bar_beats
+          raise ValidationError.new("#{context}: bar_beats must be >= 2 (got #{bb})") unless bb >= 2
+        end
+        if !duration_sec.nil? && !end_sec.nil?
+          raise ValidationError.new("#{context}: cannot specify both duration_sec and end_sec")
+        end
+        if s_sec = start_sec
+          raise ValidationError.new("#{context}: start_sec must be >= 0 (got #{s_sec})") unless s_sec.finite? && s_sec >= 0.0
+        end
+        if d_sec = duration_sec
+          raise ValidationError.new("#{context}: duration_sec must be > 0 (got #{d_sec})") unless d_sec.finite? && d_sec > 0.0
+        end
+        if e_sec = end_sec
+          raise ValidationError.new("#{context}: end_sec must be > 0 (got #{e_sec})") unless e_sec.finite? && e_sec > 0.0
+          if (s_sec = start_sec) && e_sec <= s_sec
+            raise ValidationError.new("#{context}: end_sec (#{e_sec}) must be > start_sec (#{s_sec})")
+          end
+        end
+        if sw = snap_window_ms
+          raise ValidationError.new("#{context}: snap_window_ms must be >= 0 (got #{sw})") unless sw.finite? && sw >= 0.0
         end
         if rx = group_suffix_regex
           begin
@@ -447,7 +492,18 @@ module Chime
         auto_headroom: resolve_bool(entry.auto_headroom?, d.try(&.auto_headroom?), true),
         dither: resolve_bool(entry.dither?, d.try(&.dither?), false),
         preserve_loop_markers: resolve_bool(entry.preserve_loop_markers?, d.try(&.preserve_loop_markers?), true),
-        verify_encoded: resolve_bool(entry.verify_encoded?, d.try(&.verify_encoded?), true)
+        verify_encoded: resolve_bool(entry.verify_encoded?, d.try(&.verify_encoded?), true),
+        bpm: entry.bpm || d.try(&.bpm),
+        beat_count: entry.beat_count || d.try(&.beat_count),
+        bar_beats: entry.bar_beats || d.try(&.bar_beats),
+        start_sec: entry.start_sec || d.try(&.start_sec),
+        duration_sec: entry.duration_sec || d.try(&.duration_sec),
+        end_sec: entry.end_sec || d.try(&.end_sec),
+        snap_zero_crossing: resolve_bool(entry.snap_zero_crossing?, d.try(&.snap_zero_crossing?), false),
+        snap_window_ms: entry.snap_window_ms || d.try(&.snap_window_ms) || 25.0,
+        skip_crossfade_if_looped: resolve_bool(entry.skip_crossfade_if_looped?, d.try(&.skip_crossfade_if_looped?), false),
+        respect_chime_tags: resolve_bool(entry.respect_chime_tags?, d.try(&.respect_chime_tags?), false),
+        write_chime_tags: resolve_bool(entry.write_chime_tags?, d.try(&.write_chime_tags?), true)
       )
     end
 
@@ -499,6 +555,7 @@ module Chime
         forbid_fake_stereo: resolve_bool(sb.try(&.forbid_fake_stereo?), db.try(&.forbid_fake_stereo?), false),
         min_stereo_correlation: sb.try(&.min_stereo_correlation) || db.try(&.min_stereo_correlation),
         max_loop_seam_db: sb.try(&.max_loop_seam_db) || db.try(&.max_loop_seam_db),
+        max_loop_seam_rms_db: sb.try(&.max_loop_seam_rms_db) || db.try(&.max_loop_seam_rms_db),
         max_lra_lu: sb.try(&.max_lra_lu) || db.try(&.max_lra_lu),
         loop_globs: sb.try(&.loop_globs) || db.try(&.loop_globs) || @loop_globs,
         target: target,
