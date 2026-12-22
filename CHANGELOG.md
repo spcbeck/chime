@@ -4,6 +4,11 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+
+### Added
+* **Loop/non-loop glob scoping (`CookOptions`, `Checker`, `BudgetConfig`, `Manifest`, `CLI`):** Added `loop_globs`, `non_loop_globs`, and `base_dir` resolution across cooking, checking, and manifest sets, plus an optional `is_loop` override on `Cooker.cook_file` and interactive emitter refinements.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added
