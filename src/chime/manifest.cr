@@ -47,6 +47,7 @@ module Chime
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_lra_lu : Float64?
       getter loop_globs : Array(String)?
+      getter non_loop_globs : Array(String)?
       getter? strict : Bool?
 
       def initialize
@@ -121,6 +122,8 @@ module Chime
       getter? skip_crossfade_if_looped : Bool?
       getter? respect_chime_tags : Bool?
       getter? write_chime_tags : Bool?
+      getter loop_globs : Array(String)?
+      getter non_loop_globs : Array(String)?
       getter? emit_randomizer : Bool?
       getter randomizer_mode : String?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
@@ -311,6 +314,7 @@ module Chime
     getter target : String?
     getter res_root : String?
     getter loop_globs : Array(String)?
+    getter non_loop_globs : Array(String)?
     getter presets : Hash(String, PresetConfig)?
     getter defaults : Defaults?
     getter sets : Array(SetEntry)
@@ -363,7 +367,8 @@ module Chime
       @sets.each do |entry|
         src_abs = File.expand_path(entry.source, base_dir)
         out_abs = File.expand_path(entry.output, base_dir)
-        cook_opts = resolve_cook_options(entry)
+        cook_base_dir = File.directory?(src_abs) ? src_abs : base_dir
+        cook_opts = resolve_cook_options(entry, base_dir: cook_base_dir)
 
         if File.directory?(src_abs)
           results = Cooker.cook_directory(src_abs, out_abs, cook_opts, jobs: jobs)
@@ -410,7 +415,8 @@ module Chime
 
       @sets.each do |entry|
         out_abs = File.expand_path(entry.output, base_dir)
-        cfg = resolve_check_config(entry, parsed_target, strict: strict, jobs: jobs)
+        check_base_dir = Dir.exists?(out_abs) ? out_abs : File.dirname(out_abs)
+        cfg = resolve_check_config(entry, parsed_target, strict: strict, jobs: jobs, base_dir: check_base_dir)
         rep = Checker.run([out_abs], cfg)
         total_files += rep.files_checked
         all_issues.concat(rep.issues)
@@ -429,7 +435,7 @@ module Chime
       )
     end
 
-    private def resolve_cook_options(entry : SetEntry) : CookOptions
+    private def resolve_cook_options(entry : SetEntry, base_dir : String? = nil) : CookOptions
       d = @defaults
       preset_name = entry.preset || d.try(&.preset)
       p = preset_name ? Presets.resolve(preset_name, custom: @presets) : nil
@@ -503,7 +509,10 @@ module Chime
         snap_window_ms: entry.snap_window_ms || d.try(&.snap_window_ms) || 25.0,
         skip_crossfade_if_looped: resolve_bool(entry.skip_crossfade_if_looped?, d.try(&.skip_crossfade_if_looped?), false),
         respect_chime_tags: resolve_bool(entry.respect_chime_tags?, d.try(&.respect_chime_tags?), false),
-        write_chime_tags: resolve_bool(entry.write_chime_tags?, d.try(&.write_chime_tags?), true)
+        write_chime_tags: resolve_bool(entry.write_chime_tags?, d.try(&.write_chime_tags?), true),
+        loop_globs: entry.loop_globs || entry.budgets.try(&.loop_globs) || d.try(&.loop_globs) || d.try(&.budgets).try(&.loop_globs) || @loop_globs,
+        non_loop_globs: entry.non_loop_globs || entry.budgets.try(&.non_loop_globs) || d.try(&.non_loop_globs) || d.try(&.budgets).try(&.non_loop_globs) || @non_loop_globs,
+        base_dir: base_dir
       )
     end
 
@@ -530,6 +539,7 @@ module Chime
       target : Target?,
       strict : Bool,
       jobs : Int32,
+      base_dir : String? = nil,
     ) : Checker::Config
       sb = entry.budgets
       db = @defaults.try(&.budgets)
@@ -557,7 +567,9 @@ module Chime
         max_loop_seam_db: sb.try(&.max_loop_seam_db) || db.try(&.max_loop_seam_db),
         max_loop_seam_rms_db: sb.try(&.max_loop_seam_rms_db) || db.try(&.max_loop_seam_rms_db),
         max_lra_lu: sb.try(&.max_lra_lu) || db.try(&.max_lra_lu),
-        loop_globs: sb.try(&.loop_globs) || db.try(&.loop_globs) || @loop_globs,
+        loop_globs: sb.try(&.loop_globs) || entry.loop_globs || db.try(&.loop_globs) || @defaults.try(&.loop_globs) || @loop_globs,
+        non_loop_globs: sb.try(&.non_loop_globs) || entry.non_loop_globs || db.try(&.non_loop_globs) || @defaults.try(&.non_loop_globs) || @non_loop_globs,
+        base_dir: base_dir,
         target: target,
         strict: strict || resolve_bool(sb.try(&.strict?), db.try(&.strict?), false),
         jobs: jobs

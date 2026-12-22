@@ -29,6 +29,8 @@ module Chime
       property max_lra_lu : Float64?
       property target : Target?
       property loop_globs : Array(String)?
+      property non_loop_globs : Array(String)?
+      property base_dir : String?
       property? strict : Bool
       property jobs : Int32
 
@@ -57,6 +59,8 @@ module Chime
         @max_lra_lu : Float64? = nil,
         @target : Target? = nil,
         @loop_globs : Array(String)? = nil,
+        @non_loop_globs : Array(String)? = nil,
+        @base_dir : String? = nil,
         @strict : Bool = false,
         @jobs : Int32 = Parallel.default_jobs,
       )
@@ -102,8 +106,12 @@ module Chime
 
     def self.run(paths : Array(String), config : Config = Config.new) : Report
       files = Inspector.collect_files(paths)
-      per_file_issues = Parallel.map(files, jobs: config.jobs) do |path|
-        check_file(path, config)
+      eff_config = config
+      if eff_config.base_dir.nil? && paths.size == 1 && Dir.exists?(paths[0])
+        eff_config.base_dir = File.expand_path(paths[0])
+      end
+      per_file_issues = Parallel.map(files, jobs: eff_config.jobs) do |path|
+        check_file(path, eff_config)
       end
 
       issues = [] of AuditIssue
@@ -111,14 +119,14 @@ module Chime
 
       error_count = issues.count(&.severity.error?)
       warning_count = issues.count(&.severity.warning?)
-      passed = error_count == 0 && (!config.strict? || warning_count == 0)
+      passed = error_count == 0 && (!eff_config.strict? || warning_count == 0)
 
       Report.new(
         files_checked: files.size,
         error_count: error_count,
         warning_count: warning_count,
         passed: passed,
-        issues: all_issues_sorted?(issues)
+        issues: issues
       )
     end
 
@@ -157,10 +165,6 @@ module Chime
         passed: passed,
         issues: issues
       )
-    end
-
-    private def self.all_issues_sorted?(issues : Array(AuditIssue)) : Array(AuditIssue)
-      issues
     end
 
     private def self.check_file(path : String, config : Config) : Array(AuditIssue)
@@ -218,7 +222,7 @@ module Chime
           need_loudness = !config.min_lufs.nil? || !config.max_lufs.nil? || !config.max_lra_lu.nil?
           need_lra = !config.max_lra_lu.nil?
           need_stereo = config.forbid_fake_stereo? || !config.min_stereo_correlation.nil?
-          need_seam = (!config.max_loop_seam_db.nil? || !config.max_loop_seam_rms_db.nil?) && Chime.loop_asset?(path, info, loop_globs: config.loop_globs)
+          need_seam = (!config.max_loop_seam_db.nil? || !config.max_loop_seam_rms_db.nil?) && Chime.loop_asset?(path, info, loop_globs: config.loop_globs, base_dir: config.base_dir, non_loop_globs: config.non_loop_globs)
           metrics = Analyzer.analyze(
             buf,
             loop_region: info.loop_region,
@@ -304,14 +308,14 @@ module Chime
           end
 
           if max_seam = config.max_loop_seam_db
-            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs) && metrics.loop_seam_db > max_seam
+            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs, base_dir: config.base_dir, non_loop_globs: config.non_loop_globs) && metrics.loop_seam_db > max_seam
               seam = metrics.loop_seam
               issues << AuditIssue.new(path, "chime.loop_seam", Severity::Error, "Loop seam discontinuity #{metrics.loop_seam_db.round(2)} dBFS exceeds max #{max_seam} dBFS (jump=#{seam.amplitude_jump_db.round(2)} dBFS, rms_diff=#{seam.rms_mismatch_db.round(2)} dB)")
             end
           end
 
           if max_seam_rms = config.max_loop_seam_rms_db
-            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs) && metrics.loop_seam.rms_mismatch_db > max_seam_rms
+            if Chime.loop_asset?(path, info, loop_globs: config.loop_globs, base_dir: config.base_dir, non_loop_globs: config.non_loop_globs) && metrics.loop_seam.rms_mismatch_db > max_seam_rms
               issues << AuditIssue.new(path, "chime.loop_seam_rms", Severity::Error, "Loop seam RMS mismatch #{metrics.loop_seam.rms_mismatch_db.round(2)} dB exceeds max #{max_seam_rms} dB")
             end
           end
@@ -325,7 +329,7 @@ module Chime
       end
 
       if config.target.try(&.godot4?)
-        issues.concat(Godot::ImportAuditor.audit(path, info, loop_globs: config.loop_globs))
+        issues.concat(Godot::ImportAuditor.audit(path, info, loop_globs: config.loop_globs, base_dir: config.base_dir, non_loop_globs: config.non_loop_globs))
       end
 
       issues

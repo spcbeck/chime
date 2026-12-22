@@ -12,6 +12,7 @@ module Chime
       getter target : String?
       getter? strict : Bool?
       getter loop_globs : Array(String)?
+      getter non_loop_globs : Array(String)?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
       getter max_duration : Float64?
       @[YAML::Field(converter: Chime::YamlFloatConverter)]
@@ -115,6 +116,7 @@ module Chime
         cfg.max_loop_seam_rms_db = @max_loop_seam_rms_db unless @max_loop_seam_rms_db.nil?
         cfg.max_lra_lu = @max_lra_lu unless @max_lra_lu.nil?
         cfg.loop_globs = @loop_globs unless @loop_globs.nil?
+        cfg.non_loop_globs = @non_loop_globs unless @non_loop_globs.nil?
         if t = @target
           cfg.target = Target.parse(t)
         end
@@ -130,6 +132,7 @@ module Chime
       getter target : String?
       getter? strict : Bool?
       getter loop_globs : Array(String)?
+      getter non_loop_globs : Array(String)?
       getter defaults : BudgetRule?
       getter rules : Array(BudgetRule) = [] of BudgetRule
 
@@ -173,6 +176,8 @@ module Chime
         end
         eff.strict = (@strict == true) unless @strict.nil?
         eff.loop_globs = @loop_globs unless @loop_globs.nil?
+        eff.non_loop_globs = @non_loop_globs unless @non_loop_globs.nil?
+        eff.base_dir = cli_config.base_dir || base_dirs.first?
 
         if defs = @defaults
           eff = defs.apply_to(eff)
@@ -211,6 +216,7 @@ module Chime
         eff.max_loop_seam_rms_db = cli.max_loop_seam_rms_db if cli_set.includes?(:max_loop_seam_rms)
         eff.max_lra_lu = cli.max_lra_lu if cli_set.includes?(:max_lra)
         eff.loop_globs = cli.loop_globs if cli_set.includes?(:loop_globs)
+        eff.non_loop_globs = cli.non_loop_globs if cli_set.includes?(:non_loop_globs)
         eff.target = cli.target if cli_set.includes?(:target)
         eff.strict = true if cli.strict?
         eff

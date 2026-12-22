@@ -360,6 +360,8 @@ module Chime
       def self.audit_manifest(
         manifest_path : String,
         res_root_override : String? = nil,
+        loop_globs : Array(String)? = nil,
+        non_loop_globs : Array(String)? = nil,
       ) : Array(AuditIssue)
         manifest = load_manifest(manifest_path)
         manifest_dir = File.dirname(File.expand_path(manifest_path))
@@ -368,7 +370,7 @@ module Chime
         entries = resolve_manifest_entries(manifest, manifest_path, manifest_dir, nil)
         issues = [] of AuditIssue
         entries.each do |_out_path, spec|
-          audit_stream_spec(spec, root, manifest_dir, issues)
+          audit_stream_spec(spec, root, manifest_dir, issues, loop_globs: loop_globs, non_loop_globs: non_loop_globs)
         end
         issues
       end
@@ -378,6 +380,8 @@ module Chime
         res_root : String,
         base_dir : String,
         issues : Array(AuditIssue),
+        loop_globs : Array(String)? = nil,
+        non_loop_globs : Array(String)? = nil,
       ) : Nil
         return if spec.clips.empty?
 
@@ -427,7 +431,13 @@ module Chime
             info = Chime.inspect_file(disk_path)
             audio_bpm = info.bpm
             audio_bb = info.bar_beats
-            audio_loop = !info.loop_region.nil? || Chime.loop_asset?(disk_path, info)
+            audio_loop = Chime.loop_asset?(
+              disk_path,
+              info,
+              loop_globs: loop_globs,
+              base_dir: res_root,
+              non_loop_globs: non_loop_globs
+            )
           end
 
           meta = ClipDiskMeta.new(cname, disk_path, true, is_tres, has_import, imp_bpm, imp_bc, imp_bb, imp_loop, audio_bpm, audio_bb, audio_loop)

@@ -410,4 +410,237 @@ describe "Chime loop workflow, seam analysis, chime tags, and Godot .import crea
       audit_rep.issues.should be_empty
     end
   end
+
+  it "honors loop_globs, non_loop_globs, and base_dir across Cooker, Checker, BudgetConfig, and Manifest" do
+    with_temp_dir do |dir|
+      src_dir = File.join(dir, "src")
+      amb_dir = File.join(src_dir, "amb")
+      sfx_dir = File.join(src_dir, "sfx")
+      FileUtils.mkdir_p(amb_dir)
+      FileUtils.mkdir_p(sfx_dir)
+
+      # Discontinuous wave so loop_seam checks fail if treated as looping
+      sample_rate = 44100
+      frames = 44100
+      samples = Slice(Float32).new(frames) do |idx|
+        (idx < frames // 2 ? 0.5_f32 : -0.5_f32)
+      end
+      disc_buf = Chime::AudioBuffer.new(samples, 1, sample_rate)
+
+      amb_wav = File.join(amb_dir, "wind.wav")
+      forced_off_wav = File.join(sfx_dir, "click_loop.wav")
+      Chime.write(amb_wav, disc_buf, format: Chime::Format::WAV)
+      Chime.write(forced_off_wav, disc_buf, format: Chime::Format::WAV, loop_region: Chime::LoopRegion.new(100_i64, 20000_i64))
+
+      # 1. Cooker.cook_file: non_loop_globs suppresses auto_loop_crossfade even when output path ends with _loop
+      out_off = File.join(dir, "out_single_loop.wav")
+      res_off = Chime::Cooker.cook_file(
+        forced_off_wav,
+        out_off,
+        Chime::CookOptions.new(
+          format: Chime::Format::WAV,
+          auto_loop_crossfade_ms: 100.0,
+          non_loop_globs: ["sfx/click_loop.*"],
+          base_dir: src_dir
+        )
+      )
+      res_off.info.duration_sec.should be_close(1.0, 0.005)
+      res_off.info.chime_loop_cooked?.should be_false
+
+      # 2. Cooker.cook_file: loop_globs triggers auto_loop_crossfade for non-*_loop input
+      out_amb = File.join(dir, "out_amb.wav")
+      res_amb = Chime::Cooker.cook_file(
+        amb_wav,
+        out_amb,
+        Chime::CookOptions.new(
+          format: Chime::Format::WAV,
+          auto_loop_crossfade_ms: 100.0,
+          loop_globs: ["amb/*.wav"],
+          base_dir: src_dir
+        )
+      )
+      res_amb.info.duration_sec.should be_close(0.9, 0.005)
+      res_amb.info.chime_loop_cooked?.should be_true
+
+      # 3. Cooker.cook_directory infers base_dir from input_dir
+      out_dir = File.join(dir, "cooked_dir")
+      dir_results = Chime::Cooker.cook_directory(
+        src_dir,
+        out_dir,
+        Chime::CookOptions.new(
+          format: Chime::Format::WAV,
+          auto_loop_crossfade_ms: 100.0,
+          loop_globs: ["amb/*.wav"],
+          non_loop_globs: ["sfx/*.wav"]
+        ),
+        jobs: 1
+      )
+      by_name = dir_results.to_h { |result| {File.basename(result.output_path), result} }
+      by_name["wind.wav"].info.duration_sec.should be_close(0.9, 0.005)
+      by_name["wind.wav"].info.chime_loop_cooked?.should be_true
+      by_name["click_loop.wav"].info.duration_sec.should be_close(1.0, 0.005)
+      by_name["click_loop.wav"].info.chime_loop_cooked?.should be_false
+
+      # 4. Checker honors non_loop_globs and base_dir (suppresses seam + godot4.loop_disabled)
+      File.write(File.join(sfx_dir, "click_loop.wav.import"), "[remap]\nimporter=\"wav\"\n\n[params]\nedit/loop_mode=1\ncompress/mode=0\n")
+      chk_rep = Chime::Checker.run(
+        [src_dir],
+        Chime::Checker::Config.new(
+          max_loop_seam_db: -40.0,
+          max_loop_seam_rms_db: 0.1,
+          target: Chime::Target::Godot4,
+          loop_globs: ["amb/*.wav"],
+          non_loop_globs: ["sfx/*.wav"]
+        )
+      )
+      chk_rules = chk_rep.issues.map { |issue| {File.basename(issue.path), issue.rule} }
+      chk_rules.should contain({"wind.wav", "chime.loop_seam"})
+      chk_rules.should_not contain({"click_loop.wav", "chime.loop_seam"})
+      chk_rules.should_not contain({"click_loop.wav", "chime.loop_seam_rms"})
+      chk_rules.should_not contain({"click_loop.wav.import", "godot4.loop_disabled"})
+
+      # 5. BudgetConfig honors non_loop_globs
+      budget_yml = File.join(dir, "budgets.yml")
+      File.write(budget_yml, <<-YAML)
+        non_loop_globs:
+          - "sfx/*.wav"
+        defaults:
+          max_loop_seam_db: -40
+        rules:
+          - name: amb
+            glob: "amb/*.wav"
+            loop_globs:
+              - "amb/*.wav"
+        YAML
+      bcfg = Chime::Checker::BudgetConfig.load(budget_yml)
+      brep = Chime::Checker.run([src_dir], bcfg)
+      brules = brep.issues.map { |issue| {File.basename(issue.path), issue.rule} }
+      brules.should contain({"wind.wav", "chime.loop_seam"})
+      brules.should_not contain({"click_loop.wav", "chime.loop_seam"})
+
+      # 6. Manifest cook & check propagate loop_globs / non_loop_globs
+      manifest_out = File.join(dir, "manifest_out")
+      manifest_yml = File.join(dir, "chime.yml")
+      File.write(manifest_yml, <<-YAML)
+        version: 1
+        loop_globs:
+          - "amb/*.wav"
+        non_loop_globs:
+          - "sfx/*.wav"
+        sets:
+          - name: audio
+            source: src
+            output: manifest_out
+            format: wav
+            auto_loop_crossfade_ms: 100
+            budgets:
+              max_loop_seam_db: -40
+        YAML
+      manifest = Chime::Manifest.load(manifest_yml)
+      mcook = manifest.cook(manifest_yml, jobs: 1)
+      m_by_name = mcook.results.to_h { |result| {File.basename(result.output_path), result} }
+      m_by_name["wind.wav"].info.chime_loop_cooked?.should be_true
+      m_by_name["click_loop.wav"].info.chime_loop_cooked?.should be_false
+
+      mcheck = manifest.check(manifest_yml, jobs: 1)
+      mcheck.issues.any? { |issue| File.basename(issue.path) == "click_loop.wav" && issue.rule == "chime.loop_seam" }.should be_false
+      File.directory?(manifest_out).should be_true
+    end
+  end
+
+  it "avoids false CHIME_LOOP_COOKED tags and warns when skipping loop_preroll_ms on intro+loop audio" do
+    with_temp_dir do |dir|
+      # 1. Tiny crossfade_ms yielding xfade < 2 must NOT stamp CHIME_LOOP_COOKED=1
+      tone = Chime::AudioBuffer.sine(frames: 4410, sample_rate: 44100, channels: 1, frequency: 440.0, amplitude: 0.4_f32)
+      in_wav = File.join(dir, "short.wav")
+      out_tiny_xfade = File.join(dir, "short_tiny_xfade.wav")
+      Chime.write(in_wav, tone, format: Chime::Format::WAV)
+
+      res_tiny = Chime::Cooker.cook_file(
+        in_wav,
+        out_tiny_xfade,
+        Chime::CookOptions.new(format: Chime::Format::WAV, loop_crossfade_ms: 0.01)
+      )
+      res_tiny.info.chime_loop_cooked?.should be_false
+
+      # 2. Buffer with < 4 frames must NOT stamp CHIME_LOOP_COOKED=1
+      micro_buf = Chime::AudioBuffer.zeros(frames: 3, sample_rate: 44100, channels: 1)
+      out_micro = File.join(dir, "micro.wav")
+      res_micro = Chime::Cooker.cook_buffer_to_file(
+        micro_buf,
+        out_micro,
+        Chime::CookOptions.new(format: Chime::Format::WAV, loop_crossfade_ms: 50.0)
+      )
+      res_micro.info.chime_loop_cooked?.should be_false
+
+      # 3. Intro+loop audio with loop_preroll_ms emits a warning
+      intro_wav = File.join(dir, "intro_loop.wav")
+      out_intro = File.join(dir, "intro_cooked.wav")
+      Chime.write(intro_wav, tone, format: Chime::Format::WAV, loop_region: Chime::LoopRegion.new(1000_i64, 4410_i64))
+      res_intro = Chime::Cooker.cook_file(
+        intro_wav,
+        out_intro,
+        Chime::CookOptions.new(format: Chime::Format::WAV, loop_preroll_ms: 50.0)
+      )
+      res_intro.warnings.any?(&.includes?("Skipping loop_preroll_ms")).should be_true
+    end
+  end
+
+  it "wires --loop-glob and --non-loop-glob across cook, check, godot-imports, and godot-interactive CLI commands" do
+    with_temp_dir do |dir|
+      File.write(File.join(dir, "project.godot"), "config_version=5\n")
+      audio_dir = File.join(dir, "audio")
+      FileUtils.mkdir_p(audio_dir)
+
+      sample_rate = 44100
+      frames = 44100
+      samples = Slice(Float32).new(frames) { |idx| idx < frames // 2 ? 0.5_f32 : -0.5_f32 }
+      disc_buf = Chime::AudioBuffer.new(samples, 1, sample_rate)
+
+      amb_wav = File.join(audio_dir, "pad.wav")
+      override_wav = File.join(audio_dir, "hit_loop.wav")
+      Chime.write(amb_wav, disc_buf, format: Chime::Format::WAV)
+      Chime.write(override_wav, disc_buf, format: Chime::Format::WAV, loop_region: Chime::LoopRegion.new(0_i64, 44100_i64))
+
+      err_io = IO::Memory.new
+
+      # cook --loop-glob / --non-loop-glob
+      cooked_amb = File.join(dir, "cooked_pad.wav")
+      out_io = IO::Memory.new
+      Chime::CLI.run(["cook", amb_wav, "-o", cooked_amb, "--format", "wav", "--auto-loop-crossfade", "100", "--loop-glob", "pad.wav", "--json"], out_io, err_io).should eq(0)
+      JSON.parse(out_io.to_s)["info"]["chime_tags"]["CHIME_LOOP_COOKED"].as_s.should eq("1")
+
+      cooked_hit = File.join(dir, "cooked_hit.wav")
+      out_io = IO::Memory.new
+      Chime::CLI.run(["cook", override_wav, "-o", cooked_hit, "--format", "wav", "--auto-loop-crossfade", "100", "--non-loop-glob", "hit_loop.wav", "--json"], out_io, err_io).should eq(0)
+      JSON.parse(out_io.to_s)["info"]["duration_sec"].as_f.should be_close(1.0, 0.005)
+
+      # check --non-loop-glob
+      out_io = IO::Memory.new
+      Chime::CLI.run(["check", override_wav, "--max-loop-seam", "-40", "--non-loop-glob", "hit_loop.wav"], out_io, err_io).should eq(0)
+
+      # godot-imports --non-loop-glob sets edit/loop_mode=1 on smpl WAV overridden to non-loop
+      File.write("#{override_wav}.import", "[remap]\nimporter=\"wav\"\n\n[params]\nedit/loop_mode=2\ncompress/mode=0\n")
+      out_io = IO::Memory.new
+      Chime::CLI.run(["godot-imports", "#{override_wav}.import", "--non-loop-glob", "hit_loop.wav"], out_io, err_io).should eq(0)
+      File.read("#{override_wav}.import").should contain("edit/loop_mode=1")
+
+      # godot-interactive --check --non-loop-glob suppresses auto_advance_on_loop
+      File.delete("#{override_wav}.import")
+      inter_yml = File.join(dir, "interactive.yml")
+      File.write(inter_yml, <<-YAML)
+        output: res://audio/music.tres
+        clips:
+          - name: hit
+            stream: res://audio/hit_loop.wav
+            auto_advance: enabled
+        YAML
+      out_warn = IO::Memory.new
+      Chime::CLI.run(["godot-interactive", inter_yml, "--res-root", dir, "--check", "--strict"], out_warn, err_io).should eq(2)
+      out_warn.to_s.should contain("chime.interactive.auto_advance_on_loop")
+
+      out_ok = IO::Memory.new
+      Chime::CLI.run(["godot-interactive", inter_yml, "--res-root", dir, "--check", "--strict", "--non-loop-glob", "audio/hit_loop.wav"], out_ok, err_io).should eq(0)
+    end
+  end
 end

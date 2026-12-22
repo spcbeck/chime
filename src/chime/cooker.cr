@@ -46,6 +46,9 @@ module Chime
     property? skip_crossfade_if_looped : Bool
     property? respect_chime_tags : Bool
     property? write_chime_tags : Bool
+    property loop_globs : Array(String)?
+    property non_loop_globs : Array(String)?
+    property base_dir : String?
 
     def initialize(
       @format : Format = Format::OGG,
@@ -92,6 +95,9 @@ module Chime
       @skip_crossfade_if_looped : Bool = false,
       @respect_chime_tags : Bool = false,
       @write_chime_tags : Bool = true,
+      @loop_globs : Array(String)? = nil,
+      @non_loop_globs : Array(String)? = nil,
+      @base_dir : String? = nil,
     )
     end
   end
@@ -165,10 +171,20 @@ module Chime
       is_loop : Bool = false,
       loop_start_frame : Int64 = 0_i64,
     ) : AudioBuffer
+      cook_buffer_with_state(buffer, options, is_loop: is_loop, loop_start_frame: loop_start_frame)[0]
+    end
+
+    private def self.cook_buffer_with_state(
+      buffer : AudioBuffer,
+      options : CookOptions,
+      is_loop : Bool = false,
+      loop_start_frame : Int64 = 0_i64,
+    ) : {AudioBuffer, Bool}
       opts = options.preset ? resolve_preset_options(options) : options
       unless opts.snap_window_ms.finite? && opts.snap_window_ms >= 0.0
         raise ValidationError.new("snap_window_ms must be >= 0 (got #{opts.snap_window_ms})")
       end
+      did_crossfade = false
 
       has_range = !opts.start_sec.nil? || !opts.duration_sec.nil? || !opts.end_sec.nil?
       eff_loop_start = loop_start_frame
@@ -242,7 +258,11 @@ module Chime
 
         xfade_ms = opts.loop_crossfade_ms || (is_loop ? opts.auto_loop_crossfade_ms : nil)
         if xms = xfade_ms
-          cur = Transforms::Loop.crossfade_loop(cur, xms) if xms > 0.0
+          if xms > 0.0
+            pre_frames = cur.frames
+            cur = Transforms::Loop.crossfade_loop(cur, xms)
+            did_crossfade = cur.frames < pre_frames
+          end
         end
 
         if has_stateful_mastering?(opts)
@@ -278,14 +298,16 @@ module Chime
         if xms = xfade_ms
           if xms > 0.0
             xfade_start = opts.trim_silence? ? 0_i64 : eff_loop_start
+            pre_frames = cur.frames
             cur = Transforms::Loop.crossfade_loop(cur, xms, loop_start_frame: xfade_start)
+            did_crossfade = cur.frames < pre_frames
           end
         end
 
         cur = apply_loudness_and_limiting(cur, opts, loop_preroll_ms: nil)
       end
 
-      cur
+      {cur, did_crossfade}
     end
 
     private def self.has_stateful_mastering?(opts : CookOptions) : Bool
@@ -349,9 +371,34 @@ module Chime
       cur
     end
 
-    def self.cook_file(input_path : String, output_path : String, options : CookOptions = CookOptions.new) : CookResult
+    private def self.resolve_loop_flag(
+      input_path : String?,
+      output_path : String,
+      src_info : AudioInfo?,
+      opts : CookOptions,
+    ) : Bool
+      if nlgs = opts.non_loop_globs
+        unless nlgs.empty?
+          if in_path = input_path
+            return false if nlgs.any? { |glob| Chime.match_glob?(glob, in_path, base_dir: opts.base_dir) }
+          end
+          return false if nlgs.any? { |glob| Chime.match_glob?(glob, output_path, base_dir: opts.base_dir) }
+        end
+      end
+      if in_path = input_path
+        return true if Chime.loop_asset?(in_path, src_info, loop_globs: opts.loop_globs, base_dir: opts.base_dir, non_loop_globs: opts.non_loop_globs)
+      end
+      Chime.loop_asset?(output_path, input_path ? nil : src_info, loop_globs: opts.loop_globs, base_dir: opts.base_dir, non_loop_globs: opts.non_loop_globs)
+    end
+
+    def self.cook_file(
+      input_path : String,
+      output_path : String,
+      options : CookOptions = CookOptions.new,
+      is_loop : Bool? = nil,
+    ) : CookResult
       src_info, buf = Chime.inspect_and_read(input_path)
-      loop_flag = Chime.loop_asset?(input_path, src_info) || Chime.loop_asset?(output_path)
+      loop_flag = is_loop.nil? ? resolve_loop_flag(input_path, output_path, src_info, options) : is_loop
       cook_buffer_to_file(
         buf,
         output_path,
@@ -383,7 +430,7 @@ module Chime
     ) : CookResult
       opts = options.preset ? resolve_preset_options(options, custom_presets: custom_presets) : options
       warnings = [] of String
-      loop_flag = is_loop.nil? ? Chime.loop_asset?(output_path) : is_loop
+      loop_flag = is_loop.nil? ? Chime.loop_asset?(output_path, nil, loop_globs: opts.loop_globs, base_dir: opts.base_dir, non_loop_globs: opts.non_loop_globs) : is_loop
 
       if b = opts.bpm
         raise ValidationError.new("bpm must be > 0 (got #{b})") unless b.finite? && b > 0.0
@@ -451,7 +498,10 @@ module Chime
       end
 
       raw_loop_start = (!range_modified && (slr = src_loop_region) && slr.start_frame > 0) ? slr.start_frame : 0_i64
-      cooked = cook_buffer(buffer, eff_opts, is_loop: loop_flag, loop_start_frame: raw_loop_start)
+      if (pre = eff_opts.loop_preroll_ms) && pre > 0.0 && raw_loop_start > 0
+        warnings << "Skipping loop_preroll_ms (#{pre} ms) because audio has an intro before loop start (frame #{raw_loop_start})"
+      end
+      cooked, did_crossfade = cook_buffer_with_state(buffer, eff_opts, is_loop: loop_flag, loop_start_frame: raw_loop_start)
       if eff_opts.trim_silence? && cooked.frames == 0 && buffer.frames > 0
         warnings << "Silence trimming removed all frames from '#{input_label}'"
       end
@@ -506,9 +556,9 @@ module Chime
         warnings << "Looping audio beat_count (#{bc}) is not divisible by bar_beats (#{bb})"
       end
 
-      out_chime_tags = if eff_opts.write_chime_tags?
+      out_chime_tags = if eff_opts.write_chime_tags? && !eff_opts.format.mp3?
                          tags_map = {} of String => String
-                         if applied_crossfade || (src_loop_cooked && !range_modified)
+                         if did_crossfade || (src_loop_cooked && !range_modified)
                            tags_map[ChimeTags::LOOP_COOKED] = "1"
                          end
                          if ceil = eff_opts.ceiling_db
@@ -628,8 +678,10 @@ module Chime
         {input_path, dest_path}
       end
 
+      dir_opts = options
+      dir_opts.base_dir = File.expand_path(input_dir) if dir_opts.base_dir.nil?
       Parallel.map(pairs, jobs: jobs) do |(src, dst)|
-        cook_file(src, dst, options)
+        cook_file(src, dst, dir_opts)
       end
     end
 

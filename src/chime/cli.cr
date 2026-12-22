@@ -106,6 +106,8 @@ module Chime
       opts_cfg = CookOptions.new
       cli_set = Set(Symbol).new
       cli_eq_bands = [] of EQBand
+      loop_globs = [] of String
+      non_loop_globs = [] of String
       compress_spec : String? = nil
       compress_mode : CompressorDetector? = nil
       preset_name : String? = nil
@@ -165,7 +167,9 @@ module Chime
         opts.on("--snap-zero-crossing", "Snap loop boundaries to phase-aligned rising zero-crossings") { opts_cfg.snap_zero_crossing = true }
         opts.on("--snap-window MS", "Zero-crossing snap search window in ms (default: 25)") { |v| opts_cfg.snap_window_ms = v.to_f64 }
         opts.on("--loop-crossfade MS", "Equal-power loop crossfade in ms") { |v| opts_cfg.loop_crossfade_ms = v.to_f64 }
-        opts.on("--auto-loop-crossfade MS", "Auto crossfade for *_loop files in ms") { |v| opts_cfg.auto_loop_crossfade_ms = v.to_f64 }
+        opts.on("--auto-loop-crossfade MS", "Auto crossfade for looping files in ms") { |v| opts_cfg.auto_loop_crossfade_ms = v.to_f64 }
+        opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v }
+        opts.on("--non-loop-glob GLOB", "Glob excluding files from looping (repeatable, overrides loop_globs and markers)") { |v| non_loop_globs << v }
         opts.on("--skip-crossfade-if-looped", "Skip loop crossfade when input carries CHIME_LOOP_COOKED=1 tag") { opts_cfg.skip_crossfade_if_looped = true }
         opts.on("--respect-chime-tags", "Respect CHIME_LOOP_COOKED and CHIME_LIMITED tags to avoid double-crossfading/limiting") { opts_cfg.respect_chime_tags = true }
         opts.on("--no-chime-tags", "Do not embed CHIME_* metadata tags in output") { opts_cfg.write_chime_tags = false }
@@ -235,6 +239,9 @@ module Chime
         end
       end
 
+      opts_cfg.loop_globs = loop_globs unless loop_globs.empty?
+      opts_cfg.non_loop_globs = non_loop_globs unless non_loop_globs.empty?
+
       if raw_fmt = input_format
         in_sr = input_rate
         in_ch = input_channels
@@ -248,7 +255,7 @@ module Chime
           dest,
           opts_cfg,
           input_label: input == "-" ? "<stdin>" : input,
-          is_loop: Chime.loop_asset?(dest)
+          is_loop: Chime.loop_asset?(dest, loop_globs: opts_cfg.loop_globs, base_dir: opts_cfg.base_dir, non_loop_globs: opts_cfg.non_loop_globs)
         )
         print_cook_result(stdout, result, json_output)
       elsif input == "-"
@@ -262,7 +269,7 @@ module Chime
           input_label: "<stdin>",
           src_loop_region: src_info.loop_region,
           src_frames: buf.frames.to_i64,
-          is_loop: Chime.loop_asset?(dest, src_info),
+          is_loop: Chime.loop_asset?(dest, src_info, loop_globs: opts_cfg.loop_globs, base_dir: opts_cfg.base_dir, non_loop_globs: opts_cfg.non_loop_globs),
           src_bpm: src_info.bpm,
           src_beat_count: src_info.beat_count,
           src_bar_beats: src_info.bar_beats,
@@ -481,6 +488,7 @@ module Chime
       cfg = Checker::Config.new
       cli_set = Set(Symbol).new
       loop_globs = [] of String
+      non_loop_globs = [] of String
       config_path : String? = nil
       json_output = false
       help_requested = false
@@ -490,6 +498,7 @@ module Chime
         opts.banner = "Usage: chime check <paths...> [options]"
         opts.on("--config PATH", "Per-glob audio budget config (YAML or JSON)") { |v| config_path = v }
         opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v; cli_set << :loop_globs }
+        opts.on("--non-loop-glob GLOB", "Glob excluding files from looping (repeatable, overrides loop_globs and markers)") { |v| non_loop_globs << v; cli_set << :non_loop_globs }
         opts.on("--max-duration SEC", "Maximum duration in seconds") { |v| cfg.max_duration_sec = v.to_f64; cli_set << :max_duration }
         opts.on("--min-duration SEC", "Minimum duration in seconds") { |v| cfg.min_duration_sec = v.to_f64; cli_set << :min_duration }
         opts.on("--max-file-size BYTES", "Maximum disk size in bytes") { |v| cfg.max_file_size = v.to_i64; cli_set << :max_file_size }
@@ -523,6 +532,7 @@ module Chime
       return 0 if help_requested
       raise ValidationError.new("chime check requires at least one path") if paths.empty?
       cfg.loop_globs = loop_globs unless loop_globs.empty?
+      cfg.non_loop_globs = non_loop_globs unless non_loop_globs.empty?
 
       report = if cpath = config_path
                  budget_cfg = Checker::BudgetConfig.load(cpath)
@@ -548,17 +558,19 @@ module Chime
     private def self.handle_godot_imports(args : Array(String), stdout : IO) : Int32
       opts_cfg = Godot::ImportEnforcer::Options.new
       loop_globs = [] of String
+      non_loop_globs = [] of String
       json_output = false
       help_requested = false
       paths = [] of String
 
       parser = OptionParser.new do |opts|
-        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--create-missing] [--res-root PATH] [--loop-glob GLOB] [--wav-compress MODE] [--jobs N] [--json]"
+        opts.banner = "Usage: chime godot-imports <paths...> [--check] [--dry-run] [--create-missing] [--res-root PATH] [--loop-glob GLOB] [--non-loop-glob GLOB] [--wav-compress MODE] [--jobs N] [--json]"
         opts.on("--check", "Verify .import files without modifying; exit 2 on non-compliance") { opts_cfg.check = true }
         opts.on("--dry-run", "Report changes without writing .import files") { opts_cfg.dry_run = true }
         opts.on("--create-missing", "Generate minimal valid Godot 4 .import sidecars for audio files missing one") { opts_cfg.create_missing = true }
         opts.on("--res-root PATH", "Godot project res:// root directory (auto-detected via project.godot when omitted)") { |v| opts_cfg.res_root = v }
         opts.on("--loop-glob GLOB", "Glob matching looping audio assets (repeatable, default: *_loop.*)") { |v| loop_globs << v }
+        opts.on("--non-loop-glob GLOB", "Glob excluding files from looping (repeatable, overrides loop_globs and markers)") { |v| non_loop_globs << v }
         opts.on("--wav-compress MODE", "Godot WAV compress/mode for large WAVs (default: 2 = QOA)") { |v| opts_cfg.large_wav_compress_mode = v.to_i32 }
         opts.on("--jobs N", "Parallel worker jobs (default: #{Parallel.default_jobs})") { |v| opts_cfg.jobs = v.to_i32 }
         opts.on("--json", "Emit JSON output") { json_output = true }
@@ -569,6 +581,7 @@ module Chime
       return 0 if help_requested
       raise ValidationError.new("chime godot-imports requires at least one path") if paths.empty?
       opts_cfg.loop_globs = loop_globs unless loop_globs.empty?
+      opts_cfg.non_loop_globs = non_loop_globs unless non_loop_globs.empty?
 
       report = Godot::ImportEnforcer.run(paths, opts_cfg)
       if json_output
@@ -665,6 +678,8 @@ module Chime
       manifest_path : String? = nil
       check_only = false
       strict = false
+      loop_globs = [] of String
+      non_loop_globs = [] of String
       json_output = false
       help_requested = false
       positionals = [] of String
@@ -676,6 +691,8 @@ module Chime
         opts.on("--manifest PATH", "YAML/JSON manifest defining AudioStreamInteractive clips and transitions") { |v| manifest_path = v }
         opts.on("--check", "Audit manifest stream references and beat/bar BPM metadata without writing") { check_only = true }
         opts.on("--strict", "Treat audit warnings as errors when using --check") { strict = true }
+        opts.on("--loop-glob GLOB", "Glob matching looping audio assets for --check (repeatable, default: *_loop.*)") { |v| loop_globs << v }
+        opts.on("--non-loop-glob GLOB", "Glob excluding files from looping for --check (repeatable, overrides loop_globs and markers)") { |v| non_loop_globs << v }
         opts.on("--json", "Emit JSON output") { json_output = true }
         opts.on("-h", "--help", "Show help") { help_requested = true; stdout.puts opts }
         opts.unknown_args { |unknown| positionals.concat(unknown) }
@@ -687,7 +704,12 @@ module Chime
       raise ValidationError.new("chime godot-interactive requires a manifest file path") unless mpath
 
       if check_only
-        issues = Godot::InteractiveEmitter.audit_manifest(mpath, res_root_override: res_root)
+        issues = Godot::InteractiveEmitter.audit_manifest(
+          mpath,
+          res_root_override: res_root,
+          loop_globs: loop_globs.empty? ? nil : loop_globs,
+          non_loop_globs: non_loop_globs.empty? ? nil : non_loop_globs
+        )
         err_cnt = issues.count(&.severity.error?)
         warn_cnt = issues.count(&.severity.warning?)
         passed = err_cnt == 0 && (!strict || warn_cnt == 0)
