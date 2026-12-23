@@ -4,6 +4,11 @@ All notable changes to `chime` are documented in this file.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-23
+
+### Added
+* **UE5 target support (`Chime::Target::UE5`, `Checker`):** Added `ue5` target parsing and audit warnings for lossy audio sources and non-48 kHz sample rates.
+
 ## [0.10.0] - 2026-12-22
 
 ### Added
