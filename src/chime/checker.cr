@@ -330,6 +330,23 @@ module Chime
 
       if config.target.try(&.godot4?)
         issues.concat(Godot::ImportAuditor.audit(path, info, loop_globs: config.loop_globs, base_dir: config.base_dir, non_loop_globs: config.non_loop_globs))
+      elsif config.target.try(&.ue5?)
+        if info.format.ogg? || info.format.mp3? || info.format.opus? || info.format.qoa?
+          issues << AuditIssue.new(
+            path,
+            "ue5.lossy_audio_source",
+            Severity::Warning,
+            "Audio is lossy (#{info.format.label}); UE5 prefers lossless PCM WAV so Unreal applies platform compression without double transcoding"
+          )
+        end
+        if config.expected_sample_rate.nil? && info.sample_rate != 48000
+          issues << AuditIssue.new(
+            path,
+            "ue5.non_48khz_sample_rate",
+            Severity::Warning,
+            "Sample rate #{info.sample_rate} Hz differs from UE5 standard 48000 Hz"
+          )
+        end
       end
 
       issues
